@@ -95,6 +95,16 @@
     try { localStorage.setItem(BACKUP_KEYS[0], json); } catch (e) {}
   }
 
+  // Backups are full copies, so write them after the screen has responded.
+  var backupTimer: number | null = null;
+  var pendingBackup: string | null = null;
+  function flushBackup() {
+    clearTimeout(backupTimer ?? undefined);
+    if (pendingBackup) rotateBackups(pendingBackup);
+    pendingBackup = null;
+  }
+  window.addEventListener('pagehide', flushBackup);
+
   function save() {
     var json: string;
     try {
@@ -107,8 +117,10 @@
       return;
     }
     savedState = JSON.parse(json);
-    rotateBackups(json);
-    if (undoEntry && !undoEntry.after) undoEntry.after = JSON.parse(json).days;
+    pendingBackup = json;
+    clearTimeout(backupTimer ?? undefined);
+    backupTimer = setTimeout(flushBackup, 600);
+    if (undoEntry && !undoEntry.after) undoEntry.after = savedState.days;
     if (window.Sync && window.Sync.onLocalChange) window.Sync.onLocalChange();
   }
 
@@ -674,6 +686,7 @@
     var st = window.Sync.getStatus();
     if (st.state === 'off') { pill.classList.add('hidden'); return; }
     pill.classList.remove('hidden');
+    var description = syncDescription(st);
     var text = '';
     if (st.state === 'synced') {
       text = 'Synced';
@@ -686,10 +699,15 @@
     } else {
       text = st.online ? 'Reconnecting' : 'Offline';
     }
-    pill.classList.remove('synced', 'pending', 'error', 'stale', 'desync');
-    pill.classList.add(st.state);
-    pill.title = syncDescription(st);
-    pill.setAttribute('aria-label', syncDescription(st));
+    // This runs every second: touch the page only when something changed.
+    if (!pill.classList.contains(st.state)) {
+      pill.classList.remove('synced', 'pending', 'error', 'stale', 'desync');
+      pill.classList.add(st.state);
+    }
+    if (pill.title !== description) {
+      pill.title = description;
+      pill.setAttribute('aria-label', description);
+    }
     if (els.syncPillLabel.textContent !== text) els.syncPillLabel.textContent = text;
   }
 
@@ -746,6 +764,7 @@
     const sameDay = list.dataset.day === activeDay;
     const animate = sameDay && motionEnabled() && currentView === 'today';
     const keep = new Set(tasks.map(task => task.id));
+    const moved: { row: HTMLElement; isNew: boolean }[] = [];
     existing.forEach((row, id) => { if (!sameDay || !keep.has(id || '')) row.remove(); });
     tasks.forEach((task, index) => {
       const markup = taskHtml(task, activeDay);
@@ -761,17 +780,19 @@
         rowMarkup.set(row, markup);
       }
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
-      if (animate && !row.classList.contains('completing')) {
-        const previousTop = positions.get(row);
-        const delta = previousTop === undefined ? 0 : previousTop - row.getBoundingClientRect().top;
-        if (isNew || Math.abs(delta) > 1) {
-          row.getAnimations().forEach(animation => animation.cancel());
-          row.animate(isNew
-            ? [{ opacity: 0, transform: 'translateY(7px)' }, { opacity: 1, transform: 'translateY(0)' }]
-            : [{ transform: 'translateY(' + delta + 'px)' }, { transform: 'translateY(0)' }],
-            { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' });
-        }
-      }
+      if (animate && !row.classList.contains('completing')) moved.push({ row, isNew });
+    });
+    // Measure every row before animating any, so the browser lays the list out once.
+    moved.map(({ row, isNew }) => {
+      const previousTop = positions.get(row);
+      return { row, isNew, delta: previousTop === undefined ? 0 : previousTop - row.getBoundingClientRect().top };
+    }).forEach(({ row, isNew, delta }) => {
+      if (!isNew && Math.abs(delta) <= 1) return;
+      row.getAnimations().forEach(animation => animation.cancel());
+      row.animate(isNew
+        ? [{ opacity: 0, transform: 'translateY(7px)' }, { opacity: 1, transform: 'translateY(0)' }]
+        : [{ transform: 'translateY(' + delta + 'px)' }, { transform: 'translateY(0)' }],
+        { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' });
     });
     list.dataset.day = activeDay;
   }
@@ -842,17 +863,19 @@
     button.textContent = selectedCarry.size ? 'Add selected (' + selectedCarry.size + ')' : 'Add selected';
   }
 
-  function renderCarry() {
+  function renderCarry(opening = false) {
     var candidates = carryCandidates();
     els.carryToggle.setAttribute('aria-label', 'Unfinished tasks (' + candidates.length + ')');
     els.carryToggle.title = candidates.length ? candidates.length + ' unfinished tasks' : 'No unfinished tasks';
     els.carryCount.classList.toggle('hidden', candidates.length === 0);
     ($('carryAll') as HTMLButtonElement).disabled = candidates.length === 0;
-    els.carryCount.textContent = String(candidates.length);
+    els.carryCount.textContent = candidates.length > 99 ? '99+' : String(candidates.length);
     $('emptyCarry').classList.toggle('hidden', candidates.length === 0);
     $('emptyCarry').textContent = 'Look through ' + candidates.length + ' unfinished ' + (candidates.length === 1 ? 'task' : 'tasks');
     var available = new Set(candidates.map(function (c) { return carryKey(c.day, c.task.id); }));
     selectedCarry.forEach(function (key) { if (!available.has(key)) selectedCarry.delete(key); });
+    // The list can hold hundreds of rows; build it only while it is on screen.
+    if (!opening && $('carryModal').classList.contains('hidden')) return;
     els.carryList.innerHTML = candidates.map(function (c) {
       var key = carryKey(c.day, c.task.id);
         return '<div class="carry-choice" dir="' + textDirection(c.task.text) + '"><label class="carry-selection"><input type="checkbox" data-carry="' + c.day + '" data-carry-id="' + c.task.id + '"' + (selectedCarry.has(key) ? ' checked' : '') + '>' +
@@ -1148,7 +1171,7 @@
 
   els.carryToggle.addEventListener('click', function () {
     selectedCarry.clear();
-    renderCarry();
+    renderCarry(true);
     showDialog('carryModal');
   });
   $('carryClose').addEventListener('click', closeCarry);
@@ -1956,7 +1979,7 @@
         touchPress.armed = true;
         armTask(li);
       }, 300);
-    }, { passive: false });
+    }, { passive: true });
 
     list.addEventListener('touchmove', function (e) {
       var t = e.touches[0];

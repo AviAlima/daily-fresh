@@ -143,8 +143,23 @@
     });
   }
 
+  // Motion redraws the scene every frame, so it plays for a while after each
+  // change, touch or return to the app, and then rests.
+  let restTimer = 0;
+  function wake(): void {
+    if (!host) return;
+    host.classList.remove('resting');
+    clearTimeout(restTimer);
+    restTimer = setTimeout(() => host!.classList.add('resting'), 12000);
+  }
+
+  let lastItems = '';
   function update(tasks: Item[]): void {
     if (!host) return;
+    const signature = JSON.stringify(tasks.map(t => [t.id, t.text, t.done]));
+    if (signature === lastItems) return;
+    lastItems = signature;
+    wake();
     // Task ids start with their creation time, so sorting keeps every plant in its spot.
     items = tasks.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, MAX_PLANTS);
     const keep = new Set(items.map(t => t.id));
@@ -182,7 +197,7 @@
     host = el;
     const star = (i: number) => {
       const h = hash('star' + i);
-      return '<i class="star" style="left:' + (h % 1000) / 10 + '%;top:' + (h >>> 10) % 62 + '%;--d:' + (h >>> 5) % 50 / 10 + 's;--s:' + (1 + (h >>> 16) % 3 * .7) + 'px"></i>';
+      return '<i class="star" style="left:' + (h % 1000) / 10 + '%;top:' + (h >>> 10) % 62 + '%;--d:' + (h >>> 5) % 50 / 10 + 's;--s:' + (1 + (h >>> 16) % 3) + 'px"></i>';
     };
     const drift = (cls: string, n: number) => Array.from({ length: n }, (_, i) => {
       const h = hash(cls + i);
@@ -201,6 +216,14 @@
       if (plant) showLabel(plant);
     });
     new ResizeObserver(layout).observe(host);
+    // Nothing moves while the scene is scrolled away.
+    new IntersectionObserver(entries => {
+      const awake = entries[entries.length - 1].intersectionRatio > .3;
+      if (awake && !host!.classList.contains('awake')) wake();
+      host!.classList.toggle('awake', awake);
+    }, { threshold: [0, .3, .35] }).observe(host);
+    host.addEventListener('pointerdown', wake);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
     layout();
     setTime(new Date());
   }

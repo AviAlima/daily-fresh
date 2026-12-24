@@ -70,6 +70,30 @@ function check(name: string, ok: boolean, extra?: unknown) {
       const has = await page.evaluate(() => localStorage.getItem('daily-fresh-state-v2')!.includes('Keep me'));
       check('importing an invalid backup keeps current data (' + name + ')', has);
     }
+    await page.evaluate(() => {
+      const L = (window as any).Logic;
+      const state = JSON.parse(localStorage.getItem('daily-fresh-state-v2')!);
+      const day = L.newDay();
+      for (let i = 0; i < 120; i++) day.tasks.push({ id: 'old' + i, text: 'Old ' + i, done: false, estimate: 0, order: i, carriedFrom: null, created: '', doneAt: null, ts: {} });
+      state.days[L.shiftKey(L.currentDayKey(new Date(), 0), -1)] = day;
+      localStorage.setItem('daily-fresh-state-v2', JSON.stringify(state));
+    });
+    await page.reload();
+    check('a large unfinished count stays short', await page.textContent('#carryCount') === '99+');
+    check('the hidden carry list is not built', await page.locator('#carryList .carry-choice').count() === 0);
+    await page.click('#carryToggle');
+    check('opening it lists every unfinished task', await page.locator('#carryList .carry-choice').count() === 120);
+    await page.click('#carryClose');
+    await page.evaluate(() => scrollTo(0, 0));
+    await page.waitForFunction(() => document.querySelector('#scene.resting'), null, { timeout: 20000 });
+    const moving = await page.evaluate(() => document.getAnimations().filter(a => a.playState === 'running' && (a.effect as KeyframeEffect).target?.closest('#scene')).length);
+    check('the scene stops redrawing when idle', moving === 0, moving);
+    await page.fill('#taskInput', 'Wake up');
+    await page.press('#taskInput', 'Enter');
+    check('a new task wakes the scene', await page.locator('#scene.resting').count() === 0);
+    const backup = await page.waitForFunction(() => localStorage.getItem('daily-fresh-state-b1')!.includes('Wake up'), null, { timeout: 3000 }).then(() => true, () => false);
+    check('the backup copy is still written', backup);
+
     check('no page errors', !errors.length, errors);
   } finally { await browser.close(); }
   if (failed) process.exitCode = 1;
