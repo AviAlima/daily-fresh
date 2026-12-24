@@ -31,7 +31,7 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || '/Users/avi.alima/
     assert.equal(await page.locator('#editModal').isVisible(), true);
     assert.equal(await page.inputValue('#editText'), 'Draft 45m');
     await page.click('#editSave');
-    assert.equal(await page.locator('#editModal').isVisible(), false);
+    await page.locator('#editModal').waitFor({ state: 'hidden', timeout: 2000 });
     assert.equal(await page.locator('#taskList .est-chip').textContent(), '~45m');
     await page.click('[data-edit]');
     await page.fill('#editText', 'No estimate');

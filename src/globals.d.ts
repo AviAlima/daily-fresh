@@ -74,6 +74,7 @@ interface LogicApi {
   dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>, fallbackKey?: string): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[] };
   carryCandidates(days: Record<string, DayShape>, activeDay: string): { day: string; task: TaskShape }[];
   migrate(p: unknown): AppState;
+  undoChange(days: Record<string, DayShape>, before: Record<string, DayShape>, after: Record<string, DayShape>, now: number): void;
 }
 
 interface Window {
@@ -83,6 +84,13 @@ interface Window {
       reload(): void;
       timeoutMs?: number;
     }): Promise<void>;
+  };
+  Scene: {
+    init(host: HTMLElement): void;
+    update(tasks: { id: string; text: string; done: boolean }[]): void;
+    setTime(now: Date): void;
+    mini(seed: string, ratio: number): string;
+    flower(seed: string): string;
   };
   Sync: SyncApi;
   Logic: LogicApi;

@@ -317,6 +317,50 @@
     return s;
   }
 
+  // Reverse one user action, described by the days right before and right after
+  // it. Anything that changed since — another edit, or a merge from another
+  // device — is left alone.
+  function undoChange(days: Record<string, DayShape>, before: Record<string, DayShape>, after: Record<string, DayShape>, now: number): void {
+    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+    const byId = (day: DayShape | undefined) => new Map((day?.tasks || []).map(t => [t.id, t]));
+    const fields = ['text', 'done', 'doneAt', 'estimate', 'carriedFrom', 'order'] as const;
+    Array.from(new Set([...Object.keys(before), ...Object.keys(after)])).forEach(key => {
+      if (same(before[key], after[key])) return;
+      const day = days[key] || (days[key] = newDay());
+      const old = byId(before[key]), acted = byId(after[key]);
+      if (!Array.isArray(day.tombstones)) day.tombstones = [];
+
+      // Created by the action: remove it, with a tombstone so sync cannot bring it back.
+      acted.forEach((task, id) => {
+        if (old.has(id)) return;
+        day.tasks = day.tasks.filter(t => t.id !== id);
+        if (!day.tombstones.some(t => t.id === id)) day.tombstones.push({ id, deletedAt: now, cf: task.carriedFrom });
+      });
+
+      (before[key]?.tasks || []).forEach((task, index) => {
+        const then = acted.get(task.id);
+        const current = day.tasks.find(t => t.id === task.id);
+        if (!then) {
+          // Removed by the action: restore it, newer than any tombstone already synced.
+          if (current) return;
+          const tomb = day.tombstones.find(t => t.id === task.id);
+          day.tombstones = day.tombstones.filter(t => t.id !== task.id);
+          const restored: TaskShape = JSON.parse(JSON.stringify(task));
+          restored.ts = { ...restored.ts, text: Math.max(now, (tomb?.deletedAt || 0) + 1) };
+          day.tasks.splice(Math.min(index, day.tasks.length), 0, restored);
+          return;
+        }
+        if (!current) return;
+        fields.forEach(field => {
+          if (!same(task[field], then[field]) && same(current[field], then[field])) (current as any)[field] = task[field];
+        });
+      });
+
+      const focusBefore = before[key]?.focus || null, focusAfter = after[key]?.focus || null;
+      if (focusBefore !== focusAfter && (day.focus || null) === focusAfter) day.focus = focusBefore;
+    });
+  }
+
   const root: any = typeof window !== 'undefined' ? window : global;
 
   root.Logic = {
@@ -345,7 +389,8 @@
     tombCf,
     dedupeDay,
     carryCandidates,
-    migrate
+    migrate,
+    undoChange
   };
 
   if (typeof module !== 'undefined' && (module as any).exports) {

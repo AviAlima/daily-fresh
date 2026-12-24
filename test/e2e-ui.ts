@@ -109,7 +109,7 @@ async function cleanSeed(page: any) {
   });
   await page.reload({ waitUntil: 'networkidle' });
   await sleep(400);
-  const badge = await page.$eval('#navToday .carry-count', (el: any) => el ? el.textContent : null).catch(() => null);
+  const badge = await page.$eval('#carryCount', (el: any) => el.classList.contains('hidden') ? null : el.textContent);
   check('carry badge shows 1 candidate', badge === '1', 'badge=' + badge);
   await page.click('#carryToggle');
   await sleep(300);
@@ -119,7 +119,7 @@ async function cleanSeed(page: any) {
   const afterCarry = await openTasks(page);
   check('carry moves yesterday chore into today', afterCarry.includes('Yesterday chore'), JSON.stringify(afterCarry));
   check('carried task not duplicated when carried again', await page.$$eval('#taskList .task', (els: any[]) => els.filter((e: any) => e.querySelector('.task-text').textContent === 'Yesterday chore').length) === 1);
-  const badgeAfter = await page.$eval('#navToday .carry-count', (el: any) => el ? el.textContent : null).catch(() => null);
+  const badgeAfter = await page.$eval('#carryCount', (el: any) => el.classList.contains('hidden') ? null : el.textContent);
   check('carry badge clears after carrying', badgeAfter === null, 'badge=' + badgeAfter);
 
   // ---- Bring-all with an origin AND its carried copy must not duplicate (root-based guard) ----
@@ -137,7 +137,7 @@ async function cleanSeed(page: any) {
   });
   await page.reload({ waitUntil: 'networkidle' });
   await sleep(400);
-  const stackedBadge = await page.$eval('#navToday .carry-count', (el: any) => el ? el.textContent : null).catch(() => null);
+  const stackedBadge = await page.$eval('#carryCount', (el: any) => el.classList.contains('hidden') ? null : el.textContent);
   check('only the newest copy of the chain is offered (1 candidate)', stackedBadge === '1', 'badge=' + stackedBadge);
   await page.click('#carryToggle');
   await sleep(250);
@@ -214,7 +214,7 @@ async function cleanSeed(page: any) {
   });
   await page.reload({ waitUntil: 'networkidle' });
   await sleep(400);
-  const doubledBadge = await page.$eval('#navToday .carry-count', (el: any) => el ? el.textContent : null).catch(() => null);
+  const doubledBadge = await page.$eval('#carryCount', (el: any) => el.classList.contains('hidden') ? null : el.textContent);
   check('carry list hides a task already open in today (no bounce)', doubledBadge === null, 'badge=' + doubledBadge);
   check('bring-all is disabled when no candidates remain', await page.$eval('#carryAll', (button: any) => button.disabled));
   await sleep(300);

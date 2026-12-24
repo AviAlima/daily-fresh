@@ -343,4 +343,43 @@ check('dedupeDay drops duplicate text with null carriedFrom', () => {
   assert.ok(res.dropped);
 });
 
+console.log('undoChange');
+const KEY = '2026-08-10';
+const copy = (v: any) => JSON.parse(JSON.stringify(v));
+check('undo of a delete restores the task and keeps a later remote edit and task', () => {
+  const before = { [KEY]: day({ tasks: [T('a', 'A'), T('b', 'B')] }) };
+  const after = { [KEY]: day({ tasks: [T('b', 'B')], tombstones: [{ id: 'a', deletedAt: 500 }] }) };
+  const now: any = copy(after);
+  now[KEY].tasks[0].text = 'B from phone';
+  now[KEY].tasks.push(T('c', 'C from phone'));
+  L.undoChange(now, before, after, 400);
+  assert.deepEqual(now[KEY].tasks.map((t: any) => t.text), ['A', 'B from phone', 'C from phone']);
+  assert.equal(now[KEY].tombstones.length, 0);
+  assert.ok(now[KEY].tasks[0].ts.text > 500, 'must outrank the tombstone already in the cloud');
+});
+check('undo of a completion reverts only that field', () => {
+  const before = { [KEY]: day({ tasks: [T('a', 'A')], focus: 'a' }) };
+  const after = { [KEY]: day({ tasks: [T('a', 'A', { done: true, doneAt: 9 })] }) };
+  const now: any = copy(after);
+  now[KEY].tasks[0].text = 'Renamed elsewhere';
+  now[KEY].note = 'Note from phone';
+  L.undoChange(now, before, after, 20);
+  assert.equal(now[KEY].tasks[0].done, false);
+  assert.equal(now[KEY].tasks[0].doneAt, null);
+  assert.equal(now[KEY].tasks[0].text, 'Renamed elsewhere');
+  assert.equal(now[KEY].note, 'Note from phone');
+  assert.equal(now[KEY].focus, 'a');
+});
+check('undo of a postpone tombstones the copy and leaves other tasks that day', () => {
+  const next = '2026-08-11';
+  const before = { [KEY]: day({ tasks: [T('a', 'A')] }) };
+  const after = { [KEY]: day({ tombstones: [{ id: 'a', deletedAt: 5 }] }), [next]: day({ tasks: [T('a2', 'A', { carriedFrom: { day: KEY, id: 'a' } })] }) };
+  const now: any = copy(after);
+  now[next].tasks.push(T('x', 'Planned on phone'));
+  L.undoChange(now, before, after, 10);
+  assert.deepEqual(now[KEY].tasks.map((t: any) => t.id), ['a']);
+  assert.deepEqual(now[next].tasks.map((t: any) => t.id), ['x']);
+  assert.ok(now[next].tombstones.some((t: any) => t.id === 'a2'));
+});
+
 console.log(pass + ' logic checks passed');

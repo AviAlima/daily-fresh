@@ -20,6 +20,7 @@
   var toastTimer: number | null = null;
   var calView = currentMonth();
   var lastGreeting = '';
+  var swipeLearned = false;
   var rowMarkup = new WeakMap<HTMLElement, string>();
   var motionPreference = true;
   try { motionPreference = localStorage.getItem('daily-fresh-motion') !== 'false'; } catch (e) {}
@@ -95,13 +96,19 @@
   }
 
   function save() {
+    var json: string;
     try {
       Logic.stampLocalChanges(state, savedState, Date.now());
-      var json = JSON.stringify(state);
+      json = JSON.stringify(state);
       localStorage.setItem(STORAGE_KEY, json);
-      savedState = JSON.parse(json);
-      rotateBackups(json);
-    } catch (e) {}
+    } catch (e) {
+      // Sync reads from storage, so an unsaved change must not be reported as sent.
+      toast('Could not save on this device. Export a backup in Settings.');
+      return;
+    }
+    savedState = JSON.parse(json);
+    rotateBackups(json);
+    if (undoEntry && !undoEntry.after) undoEntry.after = JSON.parse(json).days;
     if (window.Sync && window.Sync.onLocalChange) window.Sync.onLocalChange();
   }
 
@@ -197,7 +204,6 @@
     var day = today();
     var idx = day.tasks.findIndex(function (t) { return t.id === id; });
     if (idx === -1) return;
-    if (!confirm('Delete this task?')) return;
     pushUndo();
     if (day.focus === id) day.focus = null;
     if (!day.tombstones) day.tombstones = [];
@@ -234,8 +240,7 @@
       if (task.carriedFrom) closeOrigin(task.carriedFrom);
       if (day.focus === id) day.focus = null;
       completeChime();
-      if (allDone()) setTimeout(function () { toast('All done \u2014 enjoy your day'); }, 300);
-      else toast('Completed', { label: 'Undo', fn: doUndo });
+      toast(allDone() ? 'Everything is in bloom' : 'Completed', { label: 'Undo', fn: doUndo });
       setTimeout(function () {
         if (celebratingTasks[celebrationKey] !== celebrationToken) return;
         var row = Array.prototype.find.call(document.querySelectorAll('.task[data-id]'), function (el: HTMLElement) {
@@ -247,7 +252,7 @@
           delete celebratingTasks[celebrationKey];
           render();
         }, 380);
-      }, 780);
+      }, 620);
     } else {
       delete celebratingTasks[activeDay + '|' + id];
       task.doneAt = null;
@@ -341,18 +346,23 @@
     };
     t.order = today().tasks.length;
     today().tasks.push(t);
+    if (silent) return;
     save();
     render();
-    if (!silent) toast('Added to today', { label: 'Undo', fn: doUndo });
+    toast('Added to today', { label: 'Undo', fn: doUndo });
   }
 
-  function carryAll() {
-    var candidates = carryCandidates();
-    if (!candidates.length) return;
+  // Several tasks, one save, one sync write and one Undo.
+  function carryMany(chosen: { day: string; task: TaskShape }[]) {
+    if (!chosen.length) return;
     pushUndo();
-    candidates.forEach(function (c) { carryTask(c.day, c.task, true); });
-    toast(candidates.length + (candidates.length === 1 ? ' task' : ' tasks') + ' brought to today', { label: 'Undo', fn: doUndo });
+    chosen.forEach(function (c) { carryTask(c.day, c.task, true); });
+    save();
+    render();
+    toast(chosen.length + (chosen.length === 1 ? ' task' : ' tasks') + ' added to today', { label: 'Undo', fn: doUndo });
   }
+
+  function carryAll() { carryMany(carryCandidates()); }
 
   /* ================= Postpone ================= */
 
@@ -387,44 +397,18 @@
 
   /* ================= Undo ================= */
 
-  var undoSnapshot: string | null = null;
+  // One reversible action: the days just before it, and just after its save.
+  var undoEntry: { before: Record<string, DayShape>; after: Record<string, DayShape> | null } | null = null;
 
   function pushUndo() {
-    try { undoSnapshot = JSON.stringify(state.days); } catch (e) { undoSnapshot = null; }
+    undoEntry = { before: JSON.parse(JSON.stringify(state.days)), after: null };
   }
 
   function doUndo() {
-    if (!undoSnapshot) return;
-    var before: Record<string, DayShape>;
-    try { before = JSON.parse(undoSnapshot); } catch (e) { undoSnapshot = null; return; }
-    undoSnapshot = null;
-    var now = Date.now();
-    // Tasks that exist now but not in the snapshot were added after it.
-    // Tombstone them so the sync echo (or another device) cannot resurrect
-    // what the user just undid.
-    Object.keys(state.days).forEach(function (k) {
-      var b = before[k];
-      var bIds: Record<string, boolean> = {};
-      ((b && b.tasks) || []).forEach(function (t) { if (t && t.id) bIds[t.id] = true; });
-      (state.days[k].tasks || []).forEach(function (t) {
-        if (!t || !t.id || bIds[t.id]) return;
-        if (!b) { b = before[k] = { tasks: [], tombstones: [], note: '', focus: null, reflection: '', fieldTs: {}, orderTs: 0 }; }
-        if (!Array.isArray(b.tombstones)) b.tombstones = [];
-        if (!b.tombstones.some(function (x: any) { return x && x.id === t.id; })) {
-          b.tombstones.push({ id: t.id, deletedAt: now });
-        }
-      });
-    });
-    // Restored tasks must outrank any tombstone a delete may have pushed
-    // to the cloud in the meantime.
-    Object.keys(before).forEach(function (k) {
-      ((before[k] && before[k].tasks) || []).forEach(function (t) {
-        if (!t) return;
-        if (!t.ts) t.ts = {};
-        t.ts.text = now;
-      });
-    });
-    state.days = before;
+    var entry = undoEntry;
+    undoEntry = null;
+    if (!entry || !entry.after) return;
+    Logic.undoChange(state.days, entry.before, entry.after, Date.now());
     Object.keys(celebratingTasks).forEach(function (key) {
       var parts = key.split('|');
       var restored = state.days[parts[0]];
@@ -445,14 +429,10 @@
   var els = {
     greeting: $('greeting'),
     dayDate: $('dayDate'),
-    ringFg: $('ringFg'),
-    ringCount: $('ringCount'),
+    daySummary: $('daySummary'),
     taskInput: $<HTMLInputElement>('taskInput'),
     addRow: $('addRow'),
     taskList: $('taskList'),
-    listHead: $('listHead'),
-    listTitle: $('listTitle'),
-    listSub: $('listSub'),
     doneList: $('doneList'),
     doneWrap: $('doneWrap'),
     doneToggle: $('doneToggle'),
@@ -478,14 +458,9 @@
     editSave: $('editSave'),
     editClose: $('editClose'),
     noteInput: $<HTMLTextAreaElement>('noteInput'),
-    streakPill: $('streakPill'),
     historyList: $('historyList'),
     emptyHistory: $('emptyHistory'),
-    recapCard: $('recapCard'),
     recapLine: $('recapLine'),
-    statStreak: $('statStreak'),
-    statDone: $('statDone'),
-    statRate: $('statRate'),
     weekChart: $('weekChart'),
     calTitle: $('calTitle'),
     calGrid: $('calGrid'),
@@ -493,8 +468,6 @@
     themeSelect: $<HTMLSelectElement>('themeSelect'),
     soundToggle: $<HTMLInputElement>('soundToggle'),
     nameInput: $<HTMLInputElement>('nameInput'),
-    dashStrip: $('dashStrip'),
-    notesToggle: $<HTMLButtonElement>('notesToggle'),
     exportBtn: $<HTMLButtonElement>('exportBtn'),
     importBtn: $<HTMLButtonElement>('importBtn'),
     importFile: $<HTMLInputElement>('importFile'),
@@ -577,10 +550,15 @@
     } catch (e) { /* ignore */ }
   }
 
+  // Each completion climbs one step of a pentatonic scale.
   function completeChime() {
     if (!soundOn()) return;
-    tone(880, 0, 0.16, 0.12);
-    tone(1320, 0.12, 0.22, 0.1);
+    var scale = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51];
+    var n = today().tasks.filter(function (t) { return t.done; }).length;
+    var note = scale[Math.min(Math.max(n - 1, 0), scale.length - 1)];
+    tone(note, 0, 0.5, 0.1);
+    tone(note * 1.5, 0.09, 0.6, 0.06);
+    if (allDone()) [1, 1.25, 1.5, 2].forEach(function (ratio, i) { tone(523.25 * ratio, 0.3 + i * 0.11, 0.9, 0.07); });
   }
 
   function focusChime() {
@@ -600,7 +578,7 @@
     }
     document.documentElement.setAttribute('data-theme', resolved);
     var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+    if (meta) meta.setAttribute('content', getComputedStyle($('scene')).backgroundColor);
   }
 
   if (window.matchMedia) {
@@ -637,26 +615,29 @@
     var direction = textDirection(t.text);
     var celebrating = !!celebratingTasks[dayKey + '|' + t.id];
     var estChip = t.estimate ? '<span class="est-chip">' + fmtEstimate(t.estimate) + '</span>' : '';
-    var actions = '';
-    if (isToday) {
-      actions = '<div class="task-actions"><button class="icon-btn" data-edit="' + t.id + '" title="Edit">' + pencilIcon() + '</button></div>';
-    }
+    var actions = isToday
+      ? '<div class="task-actions"><button class="icon-btn" data-edit="' + t.id + '" title="Edit" aria-label="' + escapeHtml('Edit: ' + t.text) + '">' + pencilIcon() + '</button></div>'
+      : '';
+    var petals = '';
+    for (var i = 0; i < 8; i++) petals += '<i style="--a:' + i * 45 + 'deg"></i>';
     return (
       '<li class="task' + (t.done ? ' done' : '') + (celebrating ? ' completing' : '') + '" data-id="' + t.id + '" dir="' + direction + '">' +
+      '<div class="swipe-cue" dir="ltr" aria-hidden="true"><span>Done</span><span>Tomorrow</span></div>' +
+      '<div class="task-body">' +
       '<button class="check" data-check="' + t.id + '" aria-pressed="' + t.done + '" aria-label="' + escapeHtml((t.done ? 'Mark incomplete: ' : 'Complete: ') + t.text) + '">' + checkSvg() +
-      '<svg class="check-sparkles" viewBox="0 0 48 48" aria-hidden="true"><path d="M12 4.5l1.4 4.1 4.1 1.4-4.1 1.4L12 15.5l-1.4-4.1-4.1-1.4 4.1-1.4L12 4.5zM37 14l1.8 5.2 5.2 1.8-5.2 1.8L37 28l-1.8-5.2L30 21l5.2-1.8L37 14zM15 32l1.5 4.5L21 38l-4.5 1.5L15 44l-1.5-4.5L9 38l4.5-1.5L15 32z"/></svg></button>' +
-      '<span class="task-text" dir="' + direction + '">' + escapeHtml(t.text) + '</span>' +
+      '<span class="burst" aria-hidden="true">' + petals + '</span></button>' +
+      '<span class="task-text" dir="' + direction + '"><span>' + escapeHtml(t.text) + '</span></span>' +
       estChip +
       actions +
-      '</li>'
+      '</div></li>'
     );
   }
 
   function render() {
     renderToday();
-    renderHistory();
+    if (currentView === 'history') renderHistory();
     renderSettings();
-    renderNavBadges();
+    renderNav();
     renderSync();
   }
 
@@ -759,26 +740,6 @@
     }
   }
 
-  function renderDash() {
-    var el = els.dashStrip;
-    if (!el) return;
-    var keys = lastKeys(7);
-    var done7 = 0, total7 = 0;
-    keys.forEach(function (k) { var s = dayStats(k); done7 += s.done; total7 += s.total; });
-    var s0 = dayStats(activeDay);
-    var rate = total7 ? Math.round((done7 / total7) * 100) + '%' : '0%';
-    var bars = keys.map(function (k) {
-      var s = dayStats(k);
-      var pct = s.total ? Math.max(6, Math.round(s.ratio * 100)) : 6;
-      return '<span class="dash-bar' + (k === activeDay ? ' today' : '') + '"><i style="height:' + pct + '%"></i></span>';
-    }).join('');
-    el.innerHTML =
-      '<div class="dash-cell"><b>' + streak() + '</b><i>streak</i></div>' +
-      '<div class="dash-cell"><b>' + s0.done + '/' + s0.total + '</b><i>today</i></div>' +
-      '<div class="dash-cell"><b>' + rate + '</b><i>7-day</i></div>' +
-      '<div class="dash-bars">' + bars + '</div>';
-  }
-
   function renderTaskRows(list: HTMLElement, tasks: TaskShape[]) {
     const existing = new Map(Array.from(list.querySelectorAll<HTMLElement>('.task')).map(row => [row.dataset.id, row]));
     const positions = new Map(Array.from(existing.values()).map(row => [row, row.getBoundingClientRect().top]));
@@ -817,7 +778,7 @@
 
   function renderToday() {
     // Remote data can merge immediately; leave the row under the pointer intact.
-    if (dragState) return;
+    if (dragState || swipe) return;
     var day = today();
     var tasks = orderedTasks(day.tasks);
     var open = tasks.filter(function (t) { return !t.done; });
@@ -827,12 +788,11 @@
     var g = greeting();
     if (g !== lastGreeting) { els.greeting.textContent = g; lastGreeting = g; }
     els.dayDate.textContent = fullDateLabel(activeDay);
-    renderDash();
 
     var visibleTasks = orderedTasks(open.concat(celebrating));
     renderTaskRows(els.taskList, visibleTasks);
     renderTaskRows(els.doneList, done);
-    els.doneCount.textContent = done.length ? ' \u00b7 ' + done.length : '';
+    els.doneCount.textContent = done.length ? String(done.length) : '';
     var hasDone = done.length > 0;
     els.doneWrap.classList.toggle('hidden', !hasDone);
     if (!hasDone) doneOpen = false;
@@ -845,29 +805,14 @@
     els.dayCompleteCard.classList.toggle('hidden', !completed);
     els.reflectionCard.classList.toggle('hidden', !completed);
 
-    var remaining = open.length;
-    els.listTitle.textContent = tasks.length ? 'Tasks' : '';
     var planned = open.reduce(function (a, t) { return a + (t.estimate || 0); }, 0);
-    var percent = tasks.length ? Math.round(done.length / tasks.length * 100) : 0;
-    $('overviewPercent').textContent = percent + '%';
-    $('overviewProgress').setAttribute('aria-valuenow', String(percent));
-    $('overviewFill').style.width = percent + '%';
-    $('overviewRemaining').textContent = String(remaining);
-    $('overviewDone').textContent = String(done.length);
-    $('overviewPlanned').textContent = planned ? fmtEstimate(planned) : '—';
-    els.listSub.textContent = tasks.length
-      ? remaining + (remaining === 1 ? ' remaining' : ' remaining') + (planned ? ' \u00b7 ' + fmtEstimate(planned) + ' planned' : '')
-      : '';
-    els.listHead.style.display = tasks.length ? '' : 'none';
-
-    var total = tasks.length;
-    var pct = total ? Math.round((done.length / total) * 100) : 0;
-    els.ringFg.style.strokeDashoffset = (100 - pct).toFixed(1);
-    els.ringCount.textContent = done.length + '/' + total;
-
-    var st = streak();
-    els.streakPill.classList.toggle('hidden', st < 2);
-    els.streakPill.textContent = st + '-day streak';
+    els.daySummary.textContent = !tasks.length
+      ? 'A clear page, ready when you are.'
+      : completed
+        ? (tasks.length === 1 ? 'Your one task is done.' : 'All ' + tasks.length + ' tasks done.')
+        : open.length + ' to go' + (tasks.length > open.length ? ', ' + (tasks.length - open.length) + ' done' : '') + (planned ? '. About ' + fmtEstimate(planned).slice(1) + ' left.' : '.');
+    window.Scene.update(tasks);
+    $('swipeHint').classList.toggle('hidden', !open.length || !isTouchScreen() || swipeLearned);
 
     renderCarry();
     renderFocus();
@@ -904,6 +849,8 @@
     els.carryCount.classList.toggle('hidden', candidates.length === 0);
     ($('carryAll') as HTMLButtonElement).disabled = candidates.length === 0;
     els.carryCount.textContent = String(candidates.length);
+    $('emptyCarry').classList.toggle('hidden', candidates.length === 0);
+    $('emptyCarry').textContent = 'Look through ' + candidates.length + ' unfinished ' + (candidates.length === 1 ? 'task' : 'tasks');
     var available = new Set(candidates.map(function (c) { return carryKey(c.day, c.task.id); }));
     selectedCarry.forEach(function (key) { if (!available.has(key)) selectedCarry.delete(key); });
     els.carryList.innerHTML = candidates.map(function (c) {
@@ -920,6 +867,11 @@
     hideDialog('carryModal');
   }
 
+  function growText(el: HTMLTextAreaElement) {
+    el.style.height = 'auto';
+    if (el.scrollHeight) el.style.height = el.scrollHeight + 'px';
+  }
+
   function renderNote() {
     var val = today().note || '';
     if (document.activeElement !== els.noteInput) {
@@ -929,6 +881,8 @@
     if (document.activeElement !== els.reflectionInput) {
       els.reflectionInput.value = reflection;
     }
+    growText(els.noteInput);
+    growText(els.reflectionInput);
   }
 
   /* ================= Stats ================= */
@@ -947,90 +901,86 @@
 
   function renderHistory() {
     var last7 = lastKeys(7);
-    var totals = { done: 0, total: 0 };
     els.weekChart.innerHTML = last7.map(function (key) {
       var st = dayStats(key);
-      totals.done += st.done;
-      totals.total += st.total;
-      var pct = st.total ? Math.max(4, st.ratio * 100) : 4;
-      var date = new Date(key + 'T12:00:00');
-      var label = date.toLocaleDateString(undefined, { weekday: 'narrow' });
+      var name = new Date(key + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short' });
       return (
-        '<div class="chart-col" title="' + fullDateLabel(key) + (st.total ? ': ' + st.done + ' of ' + st.total + ' done' : ': no tasks') + '">' +
-        '<div class="chart-bar-wrap"><div class="chart-bar' + (key === activeDay ? ' today' : '') + (st.exists ? '' : ' empty') + '" style="height:' + pct + '%"></div></div>' +
-        '<span class="chart-label">' + label + '</span>' +
+        '<div class="chart-col' + (key === activeDay ? ' today' : '') + '" title="' + fullDateLabel(key) + (st.total ? ': ' + st.done + ' of ' + st.total + ' done' : ': no tasks') + '">' +
+        window.Scene.mini(key, st.ratio) +
+        '<span class="chart-label">' + name + '</span>' +
+        '<span class="chart-count">' + (st.total ? st.done + '/' + st.total : '\u2013') + '</span>' +
         '</div>'
       );
     }).join('');
 
-    els.statStreak.textContent = String(streak());
-    els.statDone.textContent = String(totals.done);
-    els.statRate.textContent = totals.total ? Math.round((totals.done / totals.total) * 100) + '%' : '0%';
-
-    renderRecap();
+    renderRecap(last7);
     renderCalendar();
 
     var keys = Object.keys(state.days)
       .filter(function (k) { return k !== activeDay && state.days[k].tasks.length > 0; })
       .sort()
       .reverse();
+    if (!openDays) openDays = new Set(keys.filter(function (k) { return k < activeDay; }).slice(0, 1));
     els.historyList.innerHTML = keys.map(dayCardHtml).join('');
     els.emptyHistory.style.display = keys.length ? 'none' : '';
   }
 
-  function renderRecap() {
-    var keys = lastKeys(7);
-    var total = 0;
-    var best: { n: number; key: string } = { n: -1, key: '' };
+  // Which past days are expanded; kept across the re-renders a sync can trigger.
+  var openDays: Set<string> | null = null;
+
+  function renderRecap(keys: string[]) {
+    var total = 0, planned = 0;
+    var best: { n: number; key: string } = { n: 0, key: '' };
     keys.forEach(function (k) {
       var st = dayStats(k);
       total += st.done;
+      planned += st.total;
       if (st.done > best.n) { best.n = st.done; best.key = k; }
     });
-    if (!total) {
-      els.recapCard.classList.add('hidden');
-      return;
-    }
-    els.recapCard.classList.remove('hidden');
-    var line = 'This week: <strong>' + total + '</strong> task' + (total === 1 ? '' : 's') + ' completed';
-    if (best.n > 0) line += ' \u00b7 best day: <strong>' + dayLabel(best.key) + '</strong> (' + best.n + ')';
-    line += '.';
-    els.recapLine.innerHTML = line;
+    var details = [];
+    if (planned) details.push(Math.round(total / planned * 100) + '% of what you planned');
+    if (best.n) details.push('Best day: ' + new Date(best.key + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'long' }) + ', with ' + best.n);
+    var run = streak();
+    els.recapLine.innerHTML =
+      '<strong>' + total + (total === 1 ? ' task' : ' tasks') + ' done this week</strong>' +
+      '<span>' + (details.length ? details.join('. ') + '.' : 'Your week will grow here.') +
+      (run > 1 ? ' ' + run + ' days in a row fully done.' : '') + '</span>';
   }
 
   function dayCardHtml(k: string) {
     var tasks = orderedTasks(state.days[k].tasks);
     var done = tasks.filter(function (t) { return t.done; });
-    var statsCls = tasks.length && done.length === tasks.length ? 'done-full' : '';
     var lis = tasks.map(function (t) {
-      var carried = t.carriedFrom ? '<span class="carried">\u00b7 carried</span>' : '';
       return (
         '<li class="' + (t.done ? 'done' : '') + '" dir="' + textDirection(t.text) + '">' +
         '<span class="tick">' + checkSvg() + '</span>' +
         '<span dir="auto">' + escapeHtml(t.text) + '</span>' +
-        carried +
+        (t.carriedFrom ? '<span class="carried">carried over</span>' : '') +
         '</li>'
       );
     }).join('');
-    var note = state.days[k].note
-      ? '<div class="day-note" dir="auto">' + escapeHtml(state.days[k].note) + '</div>'
-      : '';
-    var reflection = state.days[k].reflection
-      ? '<div class="day-note reflect" dir="auto">' + escapeHtml(state.days[k].reflection) + '</div>'
-      : '';
+    function noteHtml(text: string, label: string) {
+      return text ? '<div class="day-note"><b>' + label + '</b><p dir="auto">' + escapeHtml(text) + '</p></div>' : '';
+    }
     return (
-      '<div class="day-card" data-day="' + k + '">' +
-      '<div class="day-card-head">' +
+      '<details class="day-card" data-day="' + k + '"' + (openDays && openDays.has(k) ? ' open' : '') + '>' +
+      '<summary>' + window.Scene.mini(k, done.length / tasks.length) +
       '<span class="day-name">' + fullDateLabel(k) + '</span>' +
-      '<span class="day-stats ' + statsCls + '">' + done.length + ' of ' + tasks.length + ' done</span>' +
-      '<button class="del-day" data-del-day="' + k + '" title="Delete this day">Delete</button>' +
-      '</div>' +
+      '<span class="day-stats">' + (done.length === tasks.length ? 'All ' + tasks.length + ' done' : done.length + ' of ' + tasks.length + ' done') + '</span>' +
+      '</summary>' +
       '<ul>' + lis + '</ul>' +
-      note +
-      reflection +
-      '</div>'
+      noteHtml(state.days[k].note, 'Notes') +
+      noteHtml(state.days[k].reflection, 'What went well') +
+      '<button class="del-day" data-del-day="' + k + '">Delete this day</button>' +
+      '</details>'
     );
   }
+
+  els.historyList.addEventListener('toggle', function (e) {
+    var card = e.target as HTMLDetailsElement;
+    if (!openDays || !card.dataset.day) return;
+    if (card.open) openDays.add(card.dataset.day); else openDays.delete(card.dataset.day);
+  }, true);
 
   /* ================= Calendar ================= */
 
@@ -1052,9 +1002,9 @@
     for (var d = 1; d <= daysInMonth; d++) {
       var key = calKey(calView.y, calView.m, d);
       var st = dayStats(key);
-      var cls = st.exists ? (st.ratio >= 1 ? 'has-all' : 'has-part') : 'has-none';
+      var cls = st.exists ? (st.ratio >= 1 ? 'has-all' : st.done ? 'has-part' : 'has-open') : 'has-none';
       var todayCls = key === activeDay ? ' today-cell' : '';
-      html += '<span class="cal-day ' + cls + todayCls + '" data-cal-day="' + key + '" title="' + fullDateLabel(key) + (st.total ? ': ' + st.done + ' of ' + st.total + ' done' : '') + '">' + d + '<i class="cal-dot"></i></span>';
+      html += '<button type="button"' + (st.exists || key === activeDay ? '' : ' disabled') + ' class="cal-day ' + cls + todayCls + '" data-cal-day="' + key + '" title="' + fullDateLabel(key) + (st.total ? ': ' + st.done + ' of ' + st.total + ' done' : '') + '">' + d + '</button>';
     }
     els.calGrid.innerHTML = html;
   }
@@ -1078,25 +1028,12 @@
     els.nameInput.value = state.settings.name || '';
   }
 
-  function renderNavBadges() {
-    var candidates = carryCandidates().length;
+  function renderNav() {
     document.querySelectorAll<HTMLElement>('.nav-btn').forEach(function (b) {
       b.classList.toggle('active', b.dataset.view === currentView);
       if (b.dataset.view === currentView) b.setAttribute('aria-current', 'page');
       else b.removeAttribute('aria-current');
     });
-    var navToday = $('navToday');
-    var badge = navToday.querySelector('.nav-count');
-    if (candidates && currentView === 'today') {
-      if (!badge) {
-        badge = document.createElement('span');
-        badge.className = 'carry-count nav-count';
-        navToday.appendChild(badge);
-      }
-      badge.textContent = String(candidates);
-    } else if (badge) {
-      badge.remove();
-    }
   }
 
   /* ================= Toast ================= */
@@ -1127,21 +1064,22 @@
     }
     el.classList.add('show');
     clearTimeout(toastTimer ?? undefined);
-    toastTimer = setTimeout(function () { el.classList.remove('show'); }, action ? 4200 : 2400);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, action ? 6000 : 2400);
   }
 
   /* ================= View switching ================= */
 
   function switchView(view: string) {
     currentView = view;
+    document.documentElement.dataset.view = view;
     document.querySelectorAll('.view').forEach(function (v) { v.classList.add('hidden'); });
     $(view + 'View').classList.remove('hidden');
-    renderNavBadges();
+    renderNav();
     dismissKeyboard();
     window.scrollTo({ top: 0, behavior: 'instant' });
     if (view === 'history') {
       calView = currentMonth();
-      renderCalendar();
+      renderHistory();
     }
   }
 
@@ -1149,7 +1087,19 @@
     btn.addEventListener('click', function () { switchView(btn.dataset.view || 'today'); });
   });
 
-  els.syncPill.addEventListener('click', function () { switchView('settings'); });
+  $('navAdd').addEventListener('click', function () {
+    switchView('today');
+    focusTaskInput();
+  });
+  $('emptyCarry').addEventListener('click', function () { els.carryToggle.click(); });
+
+  els.syncPill.addEventListener('click', function () {
+    switchView('settings');
+    var group = els.syncRow.closest('details');
+    if (!group) return;
+    group.open = true;
+    group.scrollIntoView({ block: 'center', behavior: 'instant' });
+  });
 
   /* ================= Today events ================= */
 
@@ -1232,8 +1182,10 @@
     els.editText.value = task.text;
     els.editRow.classList.toggle('hidden', key !== activeDay);
     els.editFocusBtn.textContent = day.focus === id ? 'Clear focus' : 'Set as focus';
+    els.editPostponeBtn.classList.toggle('hidden', task.done);
     els.editPostponeRow.classList.add('hidden');
     els.editDate.value = '';
+    els.editDate.min = shiftKey(activeDay, 1);
     showDialog('editModal');
     editOpenAt = Date.now();
     resizeEditText();
@@ -1266,6 +1218,7 @@
 
   function postponeFromEdit(targetKey: string) {
     if (!editId) return;
+    if (targetKey <= activeDay) { toast('Pick a day after today'); return; }
     var text = els.editText.value.trim();
     if (!text) { els.editText.focus(); return; }
     var id = editId;
@@ -1334,11 +1287,9 @@
   $('carrySelected').addEventListener('click', function () {
     var chosen = carryCandidates().filter(function (c) { return selectedCarry.has(carryKey(c.day, c.task.id)); });
     if (!chosen.length) return;
-    pushUndo();
     closeCarry();
-    chosen.forEach(function (c) { carryTask(c.day, c.task, true); });
     selectedCarry.clear();
-    toast(chosen.length + (chosen.length === 1 ? ' task added to today' : ' tasks added to today'), { label: 'Undo', fn: doUndo });
+    carryMany(chosen);
   });
 
   $('carryAll').addEventListener('click', function () {
@@ -1362,11 +1313,13 @@
 
   els.noteInput.addEventListener('input', function () {
     today().note = els.noteInput.value;
+    growText(els.noteInput);
     save();
   });
 
   els.reflectionInput.addEventListener('input', function () {
     today().reflection = els.reflectionInput.value;
+    growText(els.reflectionInput);
     save();
   });
 
@@ -1396,7 +1349,8 @@
       return;
     }
     var card = els.historyList.querySelector('[data-day="' + key + '"]');
-    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    if (card) (card as HTMLDetailsElement).open = true;
+    if (card) card.scrollIntoView({ behavior: motionEnabled() ? 'smooth' : 'auto', block: 'start' });
   });
 
   $('calPrev').addEventListener('click', function () {
@@ -1428,6 +1382,8 @@
   });
 
   /* ================= Appearance ================= */
+
+  window.Scene.init($('scene'));
 
   function applyAppearance() {
     document.documentElement.dataset.ui = 'zen';
@@ -1539,23 +1495,12 @@
     $(item.modal).addEventListener('click', function (e) { if (e.target === $(item.modal)) hideDialog(item.modal); });
   });
 
-  function updateHeroIcon() {
-    var h = new Date().getHours();
-    var el = document.getElementById('heroIcon');
-    if (el) el.classList.toggle('night', h < 5 || h >= 18);
-    var sun = el ? el.querySelector('.ic-sun') : null;
-    var moon = el ? el.querySelector('.ic-moon') : null;
-    var night = el ? el.classList.contains('night') : false;
-    if (sun) (sun as HTMLElement).style.display = night ? 'none' : '';
-    if (moon) (moon as HTMLElement).style.display = night ? 'block' : 'none';
+  function updateSky() {
+    var before = document.documentElement.dataset.phase;
+    window.Scene.setTime(new Date());
+    if (document.documentElement.dataset.phase !== before) applyTheme();
   }
-  updateHeroIcon();
-  setInterval(updateHeroIcon, 60000);
-
-  els.notesToggle.addEventListener('click', function () {
-    var open = document.body.classList.toggle('notes-open');
-    els.notesToggle.setAttribute('aria-expanded', String(open));
-  });
+  setInterval(updateSky, 60000);
 
   applyAppearance();
   function applyPalette(palette: string) {
@@ -1706,6 +1651,7 @@
   });
 
   function eraseAll() {
+    undoEntry = null;
     state = {
       settings: state.settings,
       days: {},
@@ -1821,6 +1767,7 @@
         var data = JSON.parse(typeof result === 'string' ? result : '');
         if (data && data.state && typeof data.state.days === 'object') data = data.state;
         if (!data || typeof data.days !== 'object') throw new Error('invalid');
+        undoEntry = null;
         state = Logic.migrate(data);
         state.onboarded = true;
         activeDay = currentDayKey();
@@ -1863,12 +1810,6 @@
     li.style.touchAction = 'none';
     haptic(12);
   }
-
-  // ----- Mouse: long-press (600ms) arms a task; sliding then drags it, releasing without
-  // sliding opens the edit screen. Single clicks still hit the check/buttons directly. -----
-
-  var mousePress: { li: HTMLElement; x: number; y: number; armed: boolean } | null = null;
-  var mouseTimer: number | null = null;
 
   var dragLists = [els.taskList, els.doneList];
 
@@ -1942,6 +1883,43 @@
     return window.matchMedia('(hover: none)').matches;
   }
 
+  // A sideways swipe on an open task: right completes it, left moves it to tomorrow.
+  const SWIPE_COMMIT = 84;
+  var swipe: { li: HTMLElement; body: HTMLElement; x: number; dx: number } | null = null;
+  try { swipeLearned = localStorage.getItem('daily-fresh-swiped') === 'true'; } catch (e) {}
+
+  function moveSwipe(clientX: number) {
+    if (!swipe) return;
+    var raw = clientX - swipe.x;
+    // Past the commit point the row resists, so the threshold can be felt.
+    var over = Math.max(0, Math.abs(raw) - SWIPE_COMMIT);
+    var dx = Math.sign(raw) * (Math.min(Math.abs(raw), SWIPE_COMMIT) + over * 0.35);
+    var wasReady = Math.abs(swipe.dx) >= SWIPE_COMMIT;
+    var ready = Math.abs(raw) >= SWIPE_COMMIT;
+    swipe.dx = dx;
+    if (ready !== wasReady && ready) haptic(10);
+    swipe.li.dataset.swipe = raw > 0 ? 'done' : 'later';
+    swipe.li.classList.toggle('swipe-ready', ready);
+    swipe.body.style.transform = 'translateX(' + dx + 'px)';
+  }
+
+  function endSwipe(commit: boolean) {
+    if (!swipe) return;
+    var s = swipe;
+    var id = s.li.dataset.id || '';
+    var act = commit && Math.abs(s.dx) >= SWIPE_COMMIT;
+    swipe = null;
+    s.li.classList.remove('swiping', 'swipe-ready');
+    s.body.style.transform = '';
+    if (!act) { renderToday(); return; }
+    if (!swipeLearned) {
+      swipeLearned = true;
+      try { localStorage.setItem('daily-fresh-swiped', 'true'); } catch (e) {}
+    }
+    if (s.dx > 0) toggleTask(id);
+    else postponeTask(id, shiftKey(activeDay, 1));
+  }
+
   var touchPress: { li: HTMLElement; x: number; y: number; armed: boolean } | null = null;
 
   dragLists.forEach(function (list) {
@@ -1965,6 +1943,11 @@
     list.addEventListener('touchmove', function (e) {
       var t = e.touches[0];
       if (!t) return;
+      if (swipe) {
+        if (e.cancelable) e.preventDefault();
+        moveSwipe(t.clientX);
+        return;
+      }
       if (dragState) {
         if (e.cancelable) e.preventDefault();
         applyDrag(t.clientX, t.clientY);
@@ -1981,12 +1964,18 @@
           touchPress = null;
           clearTimeout(touchTimer ?? undefined);
           if (press.armed) { beginDrag(press.li, true); applyDrag(t.clientX, t.clientY); }
+          else if (list === els.taskList && Math.abs(dx) > Math.abs(dy) * 1.4 && !press.li.classList.contains('done')) {
+            if (e.cancelable) e.preventDefault();
+            swipe = { li: press.li, body: press.li.querySelector('.task-body') as HTMLElement, x: t.clientX, dx: 0 };
+            press.li.classList.add('swiping');
+          }
         }
       }
     }, { passive: false });
 
     list.addEventListener('touchend', function () {
       clearTimeout(touchTimer ?? undefined);
+      if (swipe) { endSwipe(true); return; }
       if (dragIsTouch) { endDrag(true); touchPress = null; return; }
       if (touchPress && touchPress.armed) {
         var id = touchPress.li.dataset.id;
@@ -1998,11 +1987,12 @@
     list.addEventListener('touchcancel', function () {
       clearTimeout(touchTimer ?? undefined);
       if (touchPress) touchPress.li.classList.remove('armed');
+      endSwipe(false);
       if (dragIsTouch) endDrag(false);
       touchPress = null;
     });
   });
-  window.addEventListener('blur', function () { endDrag(false); });
+  window.addEventListener('blur', function () { endSwipe(false); endDrag(false); });
 
   function applyDrag(clientX: number, clientY: number) {
     if (!dragState) return;
@@ -2017,7 +2007,7 @@
     dragState.dy = (dragState.startTop + dyTotal) - layoutTop;
 
     dragged.style.transition = 'none';
-    dragged.style.transform = 'translateY(' + dragState.dy + 'px) scale(1.02)';
+    dragged.style.transform = 'translateY(' + dragState.dy + 'px) scale(1.03)';
     dragged.style.zIndex = '20';
     dragged.style.position = 'relative';
 
@@ -2221,6 +2211,7 @@
   /* ================= Onboarding ================= */
 
   function openOnboarding() {
+    $('onboardGarden').innerHTML = ['a', 'bloom', 'fresh', 'garden', 'sun'].map(function (seed, i) { return window.Scene.mini(seed, i === 4 ? 0.3 : 1); }).join('');
     showDialog('onboardModal');
     var nameInput = $<HTMLInputElement>('onboardName');
     if (state.settings.name) nameInput.value = state.settings.name;
@@ -2484,5 +2475,11 @@
     window.Sync.onStatus(function () { renderSync(); renderSyncStatus(); });
     window.Sync.init({ onRemote: function () { reloadFromDisk(); render(); } });
   }
+  // Another tab saved: adopt its data so this one cannot write an older copy over it.
+  window.addEventListener('storage', function (e) {
+    if (e.key !== STORAGE_KEY || !e.newValue) return;
+    reloadFromDisk();
+    render();
+  });
   tick();
 })();
