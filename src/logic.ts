@@ -317,6 +317,18 @@
     return s;
   }
 
+  // Delete a whole day so that the deletion syncs: a missing day would simply be
+  // restored from the cloud, so keep an empty one with a tombstone per task.
+  function clearDay(day: DayShape, now: number): void {
+    const gone = new Set(day.tasks.map(t => t.id));
+    day.tombstones = (day.tombstones || []).filter(t => !gone.has(t.id))
+      .concat(day.tasks.map(t => ({ id: t.id, deletedAt: now, cf: t.carriedFrom })));
+    day.tasks = [];
+    day.note = '';
+    day.reflection = '';
+    day.focus = null;
+  }
+
   // Reverse one user action, described by the days right before and right after
   // it. Anything that changed since — another edit, or a merge from another
   // device — is left alone.
@@ -390,7 +402,8 @@
     dedupeDay,
     carryCandidates,
     migrate,
-    undoChange
+    undoChange,
+    clearDay
   };
 
   if (typeof module !== 'undefined' && (module as any).exports) {

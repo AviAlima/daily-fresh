@@ -1178,6 +1178,7 @@ root.Sync = {
   pair,
   unpair,
   onLocalChange,
+  sweepArchives,
   onStatus: (cb: () => void) => { onStatusCb = cb; }
 };
 

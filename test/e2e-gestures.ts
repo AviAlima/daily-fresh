@@ -58,6 +58,23 @@ const URL = process.env.APP_URL || 'http://127.0.0.1:8457/';
     await other.waitForFunction(() => document.querySelector('#taskList')!.textContent!.includes('Delete me'));
     console.log('PASS undo keeps changes that arrived from another tab, and both tabs agree');
 
+    await page.evaluate(() => {
+      const state = JSON.parse(localStorage.getItem('daily-fresh-state-v2')!);
+      const key = (window as any).Logic.shiftKey((window as any).Logic.currentDayKey(new Date(), 0), -1);
+      state.days[key] = { ...(window as any).Logic.newDay(), note: 'old note', tasks: [{ id: 'old', text: 'Old task', done: true, estimate: 0, order: 0, carriedFrom: null, created: '', doneAt: 1, ts: {} }] };
+      localStorage.setItem('daily-fresh-state-v2', JSON.stringify(state));
+    });
+    await page.reload();
+    await page.click('#navHistory');
+    page.once('dialog', (dialog: any) => dialog.accept());
+    const deleted = await page.locator('.day-card', { hasText: 'Old task' }).getAttribute('data-day');
+    await page.locator('[data-del-day="' + deleted + '"]').click();
+    assert.equal(await page.locator('[data-day="' + deleted + '"]').count(), 0);
+    const left = await page.evaluate((key: string) => JSON.parse(localStorage.getItem('daily-fresh-state-v2')!).days[key], deleted);
+    assert.equal(left.note, '');
+    assert.equal(left.tombstones[0].id, 'old');
+    console.log('PASS deleting a past day leaves tombstones for sync');
+
     for (const view of ['navHistory', 'navSettings', 'navToday']) {
       await page.click('#' + view);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), view + ' overflows');

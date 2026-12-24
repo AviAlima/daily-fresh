@@ -572,4 +572,32 @@ check('offline note and settings timestamps survive a delayed upload', () => {
   const merged = S.mergeDay(local.days['2026-10-31'], day({ note: 'older echo', fieldTs: { note: 100 } }));
   assert.equal(merged.day.note, 'offline note');
 });
+for (const [label, key] of [['recent', S.dayKey(new Date(Date.now() - 2 * 86400000))], ['archived', '2025-02-03']]) {
+  check('a deleted ' + label + ' day stays deleted on every device', () => {
+    const Logic = (global as any).Logic;
+    const now = Date.now();
+    const full = () => day({ tasks: [T('a', 'A', { text: 5, done: 5 }), T('b', 'B', { text: 6 })], note: 'n', reflection: 'r', fieldTs: { note: 5, reflection: 5 } });
+    const before = st({ days: { [key]: full() } });
+    const state: AppState = JSON.parse(JSON.stringify(before));
+    Logic.clearDay(state.days[key], now);
+    Logic.stampLocalChanges(state, before, now);
+
+    const pushed = label === 'recent'
+      ? S.buildPushBundle(state, { [key]: full() }, now)[key]
+      : S.planSweep(state, { '2025-Q1': { [key]: full() } }, now)['2025-Q1'][key];
+    assert.equal(pushed.tasks.length, 0);
+    assert.equal(pushed.note, '');
+
+    // The old cloud copy does not bring it back here.
+    assert.equal(S.mergeDay(state.days[key], full()).day.tasks.length, 0);
+    // A device that was offline loses it, keeps a task only it had, and does not re-upload the rest.
+    const other = full();
+    other.tasks.push(T('c', 'Only on the phone', { text: 7 }));
+    const merged = S.mergeDay(other, pushed).day;
+    assert.deepEqual(merged.tasks.map((t: TaskShape) => t.id), ['c']);
+    assert.equal(merged.note, '');
+    assert.equal(merged.reflection, '');
+    assert.deepEqual(S.pushDay(other, pushed, now + 1).tasks.map((t: TaskShape) => t.id), ['c']);
+  });
+}
 console.log(pass + ' checks passed');

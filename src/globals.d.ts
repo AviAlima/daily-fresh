@@ -39,6 +39,7 @@ interface SyncApi {
   pair(code: string): Promise<unknown>;
   unpair(): void;
   onLocalChange(): void;
+  sweepArchives(): Promise<boolean>;
   onStatus(cb: () => void): void;
 }
 
@@ -74,6 +75,7 @@ interface LogicApi {
   dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>, fallbackKey?: string): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[] };
   carryCandidates(days: Record<string, DayShape>, activeDay: string): { day: string; task: TaskShape }[];
   migrate(p: unknown): AppState;
+  clearDay(day: DayShape, now: number): void;
   undoChange(days: Record<string, DayShape>, before: Record<string, DayShape>, after: Record<string, DayShape>, now: number): void;
 }
 

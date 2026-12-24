@@ -1330,9 +1330,14 @@
     if (!t) return;
     var btn = t.closest<HTMLElement>('[data-del-day]');
     if (!btn) return;
-    if (confirm('Delete this day from history? This cannot be undone.')) {
-      delete state.days[btn.dataset.delDay || ''];
+    var day = state.days[btn.dataset.delDay || ''];
+    if (!day) return;
+    if (confirm('Delete this day from all your devices? This cannot be undone.')) {
+      Logic.clearDay(day, Date.now());
+      undoEntry = null;
       save();
+      // Older days live in archive documents, which a regular push does not touch.
+      if (window.Sync && window.Sync.sweepArchives) window.Sync.sweepArchives();
       render();
       toast('Day deleted');
     }
