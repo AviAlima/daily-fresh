@@ -1,6 +1,6 @@
 const sw = self as unknown as ServiceWorkerGlobalScope;
 
-const CACHE = 'daily-fresh-v118';
+const CACHE = 'daily-fresh-v119';
 
 const ASSETS = [
   './',
