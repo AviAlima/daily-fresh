@@ -258,16 +258,10 @@
       toast(allDone() ? 'Everything is in bloom' : 'Completed', { label: 'Undo', fn: doUndo });
       setTimeout(function () {
         if (celebratingTasks[celebrationKey] !== celebrationToken) return;
-        var row = Array.prototype.find.call(document.querySelectorAll('.task[data-id]'), function (el: HTMLElement) {
-          return el.dataset.id === id && activeDay + '|' + id === celebrationKey;
-        }) as HTMLElement | undefined;
-        if (row) row.classList.add('completion-exit');
-        setTimeout(function () {
-          if (celebratingTasks[celebrationKey] !== celebrationToken) return;
-          delete celebratingTasks[celebrationKey];
-          render();
-        }, 380);
-      }, 620);
+        // Move straight to Completed: the task is in one of the lists at every moment.
+        delete celebratingTasks[celebrationKey];
+        render();
+      }, 800);
     } else {
       delete celebratingTasks[activeDay + '|' + id];
       task.doneAt = null;
@@ -772,9 +766,11 @@
     tasks.forEach((task, index) => {
       const markup = taskHtml(task, activeDay);
       let row = sameDay ? existing.get(task.id) : undefined;
-      const completing = row?.classList.contains('completing') && !!celebratingTasks[activeDay + '|' + task.id];
+      const styledDone = !!row?.classList.contains('completing');
+      const completing = styledDone && !!celebratingTasks[activeDay + '|' + task.id];
       const isNew = !row;
-      if (!row || (!completing && rowMarkup.get(row) !== markup)) {
+      // toggleTask styles the row directly, so an undone completion must rebuild it even if the markup matches.
+      if (!row || (!completing && (styledDone || rowMarkup.get(row) !== markup))) {
         const template = document.createElement('template');
         template.innerHTML = markup;
         const replacement = template.content.firstElementChild as HTMLElement;

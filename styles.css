@@ -248,7 +248,6 @@ html:not([data-view="today"]) .orb { bottom: 48px; }
 .completing .check { animation: pop .5s var(--spring); }
 .completing .task-text > span { transition: background-size .45s .1s var(--ease); }
 .completing .burst i { animation: burst .75s var(--ease); }
-.completion-exit { opacity: 0; transform: translateY(-14px) scale(.97); transition: opacity .3s, transform .38s var(--ease); }
 
 .task.armed .task-body, .task.dragging .task-body { background: var(--surface-2); box-shadow: var(--shadow); }
 .task.dragging { touch-action: none; cursor: grabbing; }

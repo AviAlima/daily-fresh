@@ -104,6 +104,43 @@ function check(name: string, ok: boolean, extra?: unknown) {
     await page.reload();
     check('folding Completed is remembered', !(await finished.isVisible()) && await page.isVisible('#doneToggle'));
 
+    await page.click('#doneToggle');
+    const firstId = await page.locator('#taskList .task').first().getAttribute('data-id') || await page.locator('#doneList .task').first().getAttribute('data-id');
+    for (const how of ['left alone', 'undone', 'tapped again', 'reopened from another device']) {
+      await page.evaluate((id: string) => {
+        const L = (window as any).Logic;
+        const state = JSON.parse(localStorage.getItem('daily-fresh-state-v2')!);
+        Object.assign(state.days[L.currentDayKey(new Date(), 0)].tasks.find((t: any) => t.id === id), { done: false, doneAt: null });
+        localStorage.setItem('daily-fresh-state-v2', JSON.stringify(state));
+      }, firstId);
+      await page.reload();
+      const result = await page.evaluate(async ([id, how]: string[]) => {
+        const seen = () => Array.from(document.querySelectorAll('#taskList .task, #doneList .task')).filter(el =>
+          (el as HTMLElement).dataset.id === id && el.getClientRects().length > 0 && !el.classList.contains('completion-exit') && getComputedStyle(el).visibility === 'visible');
+        const wait = (ms: number) => new Promise(done => setTimeout(done, ms));
+        const tap = () => (document.querySelector('[data-check="' + id + '"]') as HTMLElement).click();
+        let hidden = 0;
+        const watch = setInterval(() => { if (!seen().length) hidden++; }, 20);
+        tap();
+        await wait(700);
+        if (how === 'undone') (document.querySelector('.toast-act') as HTMLElement).click();
+        if (how === 'tapped again') tap();
+        if (how === 'reopened from another device') {
+          const L = (window as any).Logic;
+          const state = JSON.parse(localStorage.getItem('daily-fresh-state-v2')!);
+          Object.assign(state.days[L.currentDayKey(new Date(), 0)].tasks.find((t: any) => t.id === id), { done: false, doneAt: null });
+          localStorage.setItem('daily-fresh-state-v2', JSON.stringify(state));
+          window.dispatchEvent(new StorageEvent('storage', { key: 'daily-fresh-state-v2', newValue: 'x' }));
+        }
+        await wait(700);
+        clearInterval(watch);
+        const rows = seen();
+        return { hidden, count: rows.length, list: rows[0]?.parentElement?.id, done: rows[0]?.classList.contains('done'), opacity: rows[0] && getComputedStyle(rows[0]).opacity };
+      }, [firstId, how]);
+      const open = how !== 'left alone';
+      check('a finished task never vanishes when ' + how, result.hidden === 0 && result.count === 1 && result.opacity === '1' && result.list === (open ? 'taskList' : 'doneList') && result.done === !open, result);
+    }
+
     check('no page errors', !errors.length, errors);
   } finally { await browser.close(); }
   if (failed) process.exitCode = 1;
