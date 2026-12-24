@@ -240,7 +240,11 @@ async function cleanSeed(page: any) {
   // ---- WhatsApp-style keyboard drag-dismiss on the mobile context ----
   // Synthetic TouchEvents (Chromium's native tap-outside blur would mask the
   // gesture logic with real CDP touches).
-  await mpage.evaluate(() => { document.body.classList.add('keyboard-open'); });
+  // Emulate an open keyboard the way the app detects one: a much shorter visual viewport.
+  await mpage.evaluate(() => {
+    Object.defineProperty(window.visualViewport, 'height', { configurable: true, get: () => window.innerHeight * 0.6 });
+    window.visualViewport!.dispatchEvent(new Event('resize'));
+  });
   await mpage.fill('#taskInput', 'Gesture task'); await mpage.press('#taskInput', 'Enter'); await sleep(300);
   const focusAndTrack = async () => {
     await mpage.focus('#taskInput');
@@ -260,7 +264,8 @@ async function cleanSeed(page: any) {
     }
     fire('touchstart', from[0] !== undefined ? from[0] : from.x, from[1] !== undefined ? from[1] : from.y);
     (path as Array<[number, number]>).forEach(([x, y]) => fire('touchmove', x, y));
-    fire('touchend', 0, 0);
+    const [endX, endY] = path.length ? path[path.length - 1] : [from.x, from.y];
+    fire('touchend', endX, endY);
     return (document.querySelector('.app') as HTMLElement).style.transform;
   }, [from, path] as any);
   const ptAt = (x: number, y: number) => mpage.evaluate(([x, y]: any) => {
@@ -294,6 +299,8 @@ async function cleanSeed(page: any) {
     const r = document.querySelector('#taskList .task')!.getBoundingClientRect();
     return Math.round(r.top + r.height / 2);
   });
+  // The "added" toast floats over the list; wait until the point really is the task.
+  await mpage.waitForFunction((y: number) => !!document.elementFromPoint(200, y)?.closest('.task'), ty);
   await swipe({ x: 200, y: ty }, [[200, ty + 12], [200, ty + 30], [200, ty + 50], [200, ty + 70]]);
   const st4 = await focused();
   check('drag starting on a task does not dismiss', st4 === 'taskInput', st4);

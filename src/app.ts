@@ -899,9 +899,17 @@
     return Logic.streak(state.days, activeDay);
   }
 
+  // Leave identical markup alone, so a background sync does not replay animations or drop focus.
+  var lastHtml = new WeakMap<HTMLElement, string>();
+  function setHtml(el: HTMLElement, html: string) {
+    if (lastHtml.get(el) === html) return;
+    lastHtml.set(el, html);
+    el.innerHTML = html;
+  }
+
   function renderHistory() {
     var last7 = lastKeys(7);
-    els.weekChart.innerHTML = last7.map(function (key) {
+    setHtml(els.weekChart, last7.map(function (key) {
       var st = dayStats(key);
       var name = new Date(key + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short' });
       return (
@@ -911,7 +919,7 @@
         '<span class="chart-count">' + (st.total ? st.done + '/' + st.total : '\u2013') + '</span>' +
         '</div>'
       );
-    }).join('');
+    }).join(''));
 
     renderRecap(last7);
     renderCalendar();
@@ -921,7 +929,7 @@
       .sort()
       .reverse();
     if (!openDays) openDays = new Set(keys.filter(function (k) { return k < activeDay; }).slice(0, 1));
-    els.historyList.innerHTML = keys.map(dayCardHtml).join('');
+    setHtml(els.historyList, keys.map(dayCardHtml).join(''));
     els.emptyHistory.style.display = keys.length ? 'none' : '';
   }
 
@@ -1006,7 +1014,7 @@
       var todayCls = key === activeDay ? ' today-cell' : '';
       html += '<button type="button"' + (st.exists || key === activeDay ? '' : ' disabled') + ' class="cal-day ' + cls + todayCls + '" data-cal-day="' + key + '" title="' + fullDateLabel(key) + (st.total ? ': ' + st.done + ' of ' + st.total + ' done' : '') + '">' + d + '</button>';
     }
-    els.calGrid.innerHTML = html;
+    setHtml(els.calGrid, html);
   }
 
   /* ================= Settings ================= */
@@ -1081,6 +1089,8 @@
       calView = currentMonth();
       renderHistory();
     }
+    // Text areas have no height while their page is hidden.
+    if (view === 'today') renderNote();
   }
 
   document.querySelectorAll<HTMLElement>('.nav-btn').forEach(function (btn) {
@@ -1240,7 +1250,11 @@
     if (e.key === 'Escape') { e.stopPropagation(); closeEdit(); }
   });
   els.editText.addEventListener('input', resizeEditText);
-  window.addEventListener('resize', function () { if (editId) resizeEditText(); });
+  window.addEventListener('resize', function () {
+    if (editId) resizeEditText();
+    growText(els.noteInput);
+    growText(els.reflectionInput);
+  });
   els.editFocusBtn.addEventListener('click', function () {
     if (!editId) return;
     toggleFocus(editId);
@@ -1568,8 +1582,7 @@
       els.syncStatus.textContent = 'Sync failed: ' + msg;
       els.syncStatus.classList.add('offline');
       toast('Sync failed \u2014 ' + msg);
-      els.syncStart.disabled = false;
-    });
+    }).finally(function () { els.syncStart.disabled = false; });
   });
 
   els.syncPairBtn.addEventListener('click', function () {
@@ -1587,8 +1600,7 @@
       els.syncStatus.textContent = 'Pairing failed: ' + msg;
       els.syncStatus.classList.add('offline');
       toast('Pairing failed \u2014 ' + msg);
-      els.syncPairBtn.disabled = false;
-    });
+    }).finally(function () { els.syncPairBtn.disabled = false; });
   });
 
   els.syncInput.addEventListener('keydown', function (e) {
@@ -1645,7 +1657,7 @@
   els.viewLogBtn.addEventListener('click', function () {
     var el = els.syncLogView;
     var hidden = el.classList.toggle('hidden');
-    els.viewLogBtn.textContent = hidden ? 'View' : 'Hide';
+    els.viewLogBtn.textContent = hidden ? 'View log' : 'Hide log';
     if (!hidden) {
       var lines = currentSyncLog().slice(-60).map(function (e) {
         var d = new Date(e.t);
@@ -1770,8 +1782,8 @@
       try {
         var result = reader.result;
         var data = JSON.parse(typeof result === 'string' ? result : '');
-        if (data && data.state && typeof data.state.days === 'object') data = data.state;
-        if (!data || typeof data.days !== 'object') throw new Error('invalid');
+        if (data && data.state) data = data.state;
+        if (!Logic.isBackup(data)) throw new Error('invalid');
         undoEntry = null;
         state = Logic.migrate(data);
         state.onboarded = true;
@@ -1916,7 +1928,8 @@
     swipe = null;
     s.li.classList.remove('swiping', 'swipe-ready');
     s.body.style.transform = '';
-    if (!act) { renderToday(); return; }
+    renderToday(); // catch up on anything that arrived mid-swipe
+    if (!act) return;
     if (!swipeLearned) {
       swipeLearned = true;
       try { localStorage.setItem('daily-fresh-swiped', 'true'); } catch (e) {}
@@ -2315,20 +2328,22 @@
   }
 
   /* Keep native scrolling; never transform the app or its fixed navigation. */
-  var keyboardTouch: { x: number; y: number } | null = null;
+  var keyboardTouch: { x: number; y: number; task: boolean } | null = null;
   document.addEventListener('touchstart', function (e) {
     keyboardTouch = null;
     if (!kbdOpen || e.touches.length !== 1) return;
     var target = e.target as HTMLElement | null;
-    if (!target || target.closest('button, input, textarea, select, a, .task, .modal-backdrop')) return;
-    keyboardTouch = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+    if (!target || target.closest('button, input, textarea, select, a, .modal-backdrop')) return;
+    // On a task only a tap counts; dragging and swiping belong to the task.
+    keyboardTouch = { x: e.touches[0].clientX, y: e.touches[0].clientY, task: !!target.closest('.task') };
   }, { passive: true });
   document.addEventListener('touchend', function (e) {
     if (!keyboardTouch || !e.changedTouches.length) return;
     var dx = e.changedTouches[0].clientX - keyboardTouch.x;
     var dy = e.changedTouches[0].clientY - keyboardTouch.y;
+    var onTask = keyboardTouch.task;
     keyboardTouch = null;
-    if ((Math.abs(dx) < 8 && Math.abs(dy) < 8) || (dy > 44 && Math.abs(dy) > Math.abs(dx))) dismissKeyboard();
+    if ((Math.abs(dx) < 8 && Math.abs(dy) < 8) || (!onTask && dy > 44 && Math.abs(dy) > Math.abs(dx))) dismissKeyboard();
   }, { passive: true });
   document.addEventListener('touchcancel', function () { keyboardTouch = null; }, { passive: true });
 

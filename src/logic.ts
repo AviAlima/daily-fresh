@@ -317,6 +317,16 @@
     return s;
   }
 
+  function isBackup(data: any): boolean {
+    const plain = (v: any) => !!v && typeof v === 'object' && !Array.isArray(v);
+    return plain(data) && plain(data.days) && Object.keys(data.days).every(key => {
+      const day = data.days[key];
+      const tasks = Array.isArray(day) ? day : plain(day) ? day.tasks ?? [] : null;
+      return /^\d{4}-\d{2}-\d{2}$/.test(key) && Array.isArray(tasks) &&
+        tasks.every((t: any) => plain(t) && typeof t.id === 'string' && typeof t.text === 'string');
+    });
+  }
+
   // Delete a whole day so that the deletion syncs: a missing day would simply be
   // restored from the cloud, so keep an empty one with a tombstone per task.
   function clearDay(day: DayShape, now: number): void {
@@ -403,7 +413,8 @@
     carryCandidates,
     migrate,
     undoChange,
-    clearDay
+    clearDay,
+    isBackup
   };
 
   if (typeof module !== 'undefined' && (module as any).exports) {

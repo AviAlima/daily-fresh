@@ -382,4 +382,14 @@ check('undo of a postpone tombstones the copy and leaves other tasks that day', 
   assert.ok(now[next].tombstones.some((t: any) => t.id === 'a2'));
 });
 
+for (const [name, data, ok] of [
+  ['current format', { days: { '2026-01-01': { tasks: [{ id: 'a', text: 'A' }], note: 'n' } } }, true],
+  ['legacy list days', { days: { '2026-01-01': [{ id: 'a', text: 'A' }] } }, true],
+  ['a day with only a note', { days: { '2026-01-01': { note: 'n' } } }, true],
+  ['no days yet', { days: {} }, true],
+  ['null days', { days: null }, false],
+  ['tasks that are not a list', { days: { '2026-01-01': { tasks: 'x' } } }, false]
+] as [string, unknown, boolean][]) {
+  check('backup check: ' + name, () => assert.equal(L.isBackup(data), ok));
+}
 console.log(pass + ' logic checks passed');
