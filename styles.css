@@ -12,6 +12,7 @@
   --hero: 332px;
   --dock-space: 104px;
   --kbd-space: 0px;
+  --kbd-bottom: 0px;
   --r: 20px;
 }
 
@@ -212,6 +213,11 @@ html:not([data-view="today"]) .orb { bottom: 48px; }
 .view { max-width: calc(var(--column) + 40px); margin: 0 auto; padding: 0 20px calc(var(--dock-space) + env(safe-area-inset-bottom, 0px) + var(--kbd-space)); animation: fade .4s var(--ease); }
 .add-row { position: relative; display: flex; align-items: center; gap: 8px; margin: 4px 0 18px; padding: 7px; border-radius: 28px; background: var(--surface); box-shadow: inset 0 0 0 1.5px var(--line); transition: box-shadow .25s; }
 .add-row:focus-within { box-shadow: inset 0 0 0 2px var(--accent), 0 0 0 6px var(--accent-soft); }
+/* While typing, the field stays at the top and the list scrolls beneath it. */
+.keyboard-open #todayView { min-height: 100dvh; padding-bottom: calc(40px + var(--kbd-space)); }
+.keyboard-open .add-row:focus-within { position: sticky; z-index: 5; top: calc(var(--visible-top, 0px) + env(safe-area-inset-top, 0px) + 12px); }
+.keyboard-open .add-row:focus-within::before { content: ""; position: absolute; z-index: -1; inset: calc(-14px - env(safe-area-inset-top, 0px)) -20px 50%; background: var(--bg); }
+.keyboard-open .add-row:focus-within::after { content: ""; position: absolute; z-index: -1; inset: 0; border-radius: inherit; background: var(--surface); box-shadow: inset 0 0 0 2px var(--accent); }
 .add-row input { flex: 1; min-width: 0; height: 44px; padding: 0 14px; background: none; border: 0; outline: 0; font-size: 18px; }
 .add-btn { order: 2; width: 44px; height: 44px; border-radius: 50%; }
 .add-row:has(input:placeholder-shown) .add-btn { background: var(--accent-soft); color: var(--accent); }
@@ -436,7 +442,7 @@ input:focus-visible + .slider { outline: 3px solid var(--accent); outline-offset
 .modal-close { position: absolute; z-index: 1; top: 14px; right: 14px; width: 44px; height: 44px; border-radius: 50%; background: var(--surface-2); color: var(--dim); font-size: 19px; line-height: 1; }
 .primary-big { width: 100%; min-height: 54px; border-radius: 27px; font-size: 18px; }
 
-.edit-modal textarea { display: block; width: 100%; max-height: 38vh; margin: 16px 0 12px; padding: 14px 16px; resize: none; font-size: 20px; line-height: 1.4; border-radius: 18px; }
+.edit-modal textarea { display: block; width: 100%; max-height: calc(var(--visible-height, 100dvh) * .38); margin: 16px 0 12px; padding: 14px 16px; resize: none; font-size: 20px; line-height: 1.4; border-radius: 18px; }
 .edit-row, .postpone-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .edit-row > * { flex: 1 1 auto; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 0 14px; }
 .postpone-row { padding: 10px; border-radius: 20px; background: var(--accent-soft); animation: rise .3s var(--ease); }
@@ -489,13 +495,19 @@ input:focus-visible + .slider { outline: 3px solid var(--accent); outline-offset
 .onboard-copy { margin: 10px 0 20px; color: var(--dim); }
 .onboard-name { display: grid; gap: 7px; margin-bottom: 16px; }
 .onboard-name label { font-weight: 600; } .onboard-name em { color: var(--dim); font-style: normal; font-weight: 400; }
+/* Short space above the keyboard: keep the field and its button, drop the decoration. */
+.keyboard-open .modal { padding-bottom: 20px; }
+.keyboard-open .onboard { padding-top: 26px; }
+.keyboard-open :is(.onboard-garden, .onboard-copy) { display: none; }
+.keyboard-open .onboard h2 { margin-bottom: 16px; }
+.keyboard-open .edit-modal .primary-big { position: sticky; bottom: 0; }
 .erase-modal input { width: 100%; }
 .erase-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
-.toast { position: fixed; z-index: 70; left: 50%; bottom: calc(96px + env(safe-area-inset-bottom, 0px) + var(--kbd-space)); display: flex; align-items: center; gap: 6px; max-width: calc(100% - 32px); min-height: 48px; padding: 6px 20px; border-radius: 24px; background: var(--text); color: var(--bg); font-size: 16px; font-weight: 600; box-shadow: var(--shadow); opacity: 0; pointer-events: none; transform: translate(-50%, 24px) scale(.94); transition: opacity .2s, transform .45s var(--spring); }
+.toast { position: fixed; z-index: 70; left: 50%; bottom: calc(96px + env(safe-area-inset-bottom, 0px) + var(--kbd-bottom)); display: flex; align-items: center; gap: 6px; max-width: calc(100% - 32px); min-height: 48px; padding: 6px 20px; border-radius: 24px; background: var(--text); color: var(--bg); font-size: 16px; font-weight: 600; box-shadow: var(--shadow); opacity: 0; pointer-events: none; transform: translate(-50%, 24px) scale(.94); transition: opacity .2s, transform .45s var(--spring); }
 .toast.show { opacity: 1; pointer-events: auto; transform: translate(-50%, 0); }
 .toast-act { min-height: 44px; margin: -6px -14px -6px 4px; padding: 0 14px; color: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
-.keyboard-open .toast { bottom: calc(16px + var(--kbd-space)); }
+.keyboard-open .toast { bottom: calc(16px + var(--kbd-bottom)); }
 
 /* ================= Wide screens ================= */
 

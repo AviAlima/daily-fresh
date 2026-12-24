@@ -137,7 +137,7 @@
       <div class="modal edit-modal" role="dialog" aria-modal="true" aria-label="Edit task">
         <button class="modal-close" id="editClose" title="Close">&#10005;</button>
         <h2 class="modal-title">Edit task</h2>
-        <textarea id="editText" dir="auto" maxlength="200" rows="2" placeholder="Task text"></textarea>
+        <textarea id="editText" enterkeyhint="done" dir="auto" maxlength="200" rows="2" placeholder="Task text"></textarea>
         <div class="edit-row" id="editRow">
           <button class="timer-btn" id="editFocusBtn">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.9 6.26L21.5 9.3l-4.75 4.4 1.16 6.63L12 17.13l-5.91 3.2 1.16-6.63L2.5 9.3l6.6-1.04z"/></svg>
@@ -202,7 +202,7 @@
         <div class="settings-group-content">
           <div class="setting-row">
             <div class="setting-label"><span>Your name</span><span class="setting-sub">Used in the daily greeting</span></div>
-            <input type="text" id="nameInput" class="text-input" dir="auto" placeholder="e.g. Avi" maxlength="24">
+            <input type="text" id="nameInput" enterkeyhint="done" class="text-input" dir="auto" placeholder="e.g. Avi" maxlength="24">
           </div>
           <div class="setting-row">
             <div class="setting-label"><span>New day starts at</span><span class="setting-sub">Your page resets fresh at this hour</span></div>
@@ -267,7 +267,7 @@
               <div id="syncStartWrap"><button class="timer-btn primary" id="syncStart">Create a sync code</button></div>
               <div class="sync-join" id="syncPairWrap">
                 <label for="syncInput">Have a code from your other device?</label>
-                <div class="sync-enter-row"><input type="text" id="syncInput" class="text-input" dir="ltr" autocomplete="off" placeholder="Enter sync code"><button class="timer-btn" id="syncPairBtn">Pair</button></div>
+                <div class="sync-enter-row"><input type="text" id="syncInput" enterkeyhint="go" class="text-input" dir="ltr" autocomplete="off" placeholder="Enter sync code"><button class="timer-btn" id="syncPairBtn">Pair</button></div>
               </div>
             </div>
             <div class="sync-connected hidden" id="syncBody">
@@ -386,7 +386,7 @@
     <p class="onboard-copy">Add what matters today and watch it grow: every finished task becomes a flower. Tomorrow you start on clear ground, and anything unfinished stays safe in History.</p>
     <div class="onboard-name">
       <label for="onboardName">What should we call you? <em>(optional)</em></label>
-      <input type="text" id="onboardName" dir="auto" placeholder="Your name" maxlength="24">
+      <input type="text" id="onboardName" enterkeyhint="go" dir="auto" placeholder="Your name" maxlength="24">
     </div>
     <button class="primary-big" id="onboardStart">Start fresh</button>
   </div>

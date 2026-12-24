@@ -1141,7 +1141,8 @@
     if (!text.trim()) { els.taskInput.focus(); return; }
     addTask(text);
     els.taskInput.value = '';
-    els.taskInput.focus();
+    els.taskInput.focus({ preventScroll: true });
+    revealNewTask();
   }
 
   function focusTaskInput() {
@@ -1583,6 +1584,9 @@
     toast('Sounds ' + (state.settings.sound ? 'on' : 'off'));
   });
 
+  els.nameInput.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.isComposing) dismissKeyboard();
+  });
   els.nameInput.addEventListener('change', function () {
     state.settings.name = els.nameInput.value.trim();
     save();
@@ -1627,7 +1631,7 @@
   });
 
   els.syncInput.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter') els.syncPairBtn.click();
+    if (e.key === 'Enter' && els.syncInput.value.trim()) { dismissKeyboard(); els.syncPairBtn.click(); }
   });
 
   els.syncReveal.addEventListener('click', function () {
@@ -2259,6 +2263,10 @@
     setTimeout(function () { nameInput.focus(); }, 100);
   }
 
+  $('onboardName').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.isComposing) $('onboardStart').click();
+  });
+
   $('onboardStart').addEventListener('click', function () {
     var name = $<HTMLInputElement>('onboardName').value.trim();
     if (name) state.settings.name = name;
@@ -2329,16 +2337,28 @@
   /* ================= Keyboard symbiosis ================= */
 
   var kbdOpen = false;
+  // Tallest window seen per width: Android shrinks the window itself for the keyboard.
+  var fullHeights: Record<number, number> = {};
+
+  function isTextField(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
+    return !!el && (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && /^(text|search|url|email|tel|number|password)$/.test((el as HTMLInputElement).type))) && !(el as HTMLInputElement).readOnly;
+  }
 
   function kbdSpace() {
     var vv = window.visualViewport;
     if (!vv) return false;
-    document.documentElement.style.setProperty('--visible-height', vv.height + 'px');
-    document.documentElement.style.setProperty('--visible-top', vv.offsetTop + 'px');
+    var root = document.documentElement;
+    var full = fullHeights[window.innerWidth] = Math.max(fullHeights[window.innerWidth] || 0, window.innerHeight);
     var th = kbdOpen ? 0.95 : 0.80;
-    var open = vv.height < window.innerHeight * th;
-    var space = open ? Math.max(0, Math.round(window.innerHeight - vv.height)) : 0;
-    document.documentElement.style.setProperty('--kbd-space', space + 'px');
+    // Multiplying by the scale keeps a pinch zoom from looking like a keyboard.
+    var covered = vv.height * vv.scale < window.innerHeight * th;
+    var shrunk = isTouchScreen() && isTextField(document.activeElement) && window.innerHeight < full * th;
+    var open = covered || shrunk;
+    root.style.setProperty('--visible-height', vv.height + 'px');
+    root.style.setProperty('--visible-top', vv.offsetTop + 'px');
+    root.style.setProperty('--kbd-space', (covered ? Math.max(0, Math.round(window.innerHeight - vv.height)) : 0) + 'px');
+    // Fixed elements hang from the layout viewport, which iOS may have panned.
+    root.style.setProperty('--kbd-bottom', (covered ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)) : 0) + 'px');
     document.body.classList.toggle('keyboard-open', open);
     var flipped = open !== kbdOpen;
     kbdOpen = open;
@@ -2372,39 +2392,68 @@
 
   /* ================= Keyboard focus helpers ================= */
 
-  function bringFocusedIntoView(el: Element | null) {
-    if (el && el.closest('.modal-backdrop')) return;
-    if (!document.body.classList.contains('keyboard-open')) return;
-    if (el && typeof el.scrollIntoView === 'function') {
-      setTimeout(function () {
-        if (document.activeElement === el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      }, 220);
+  var revealTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function revealSoon() {
+    clearTimeout(revealTimer ?? undefined);
+    // One move, after the keyboard has settled.
+    revealTimer = setTimeout(function () { revealField(motionEnabled()); }, 120);
+  }
+
+  /* Scroll only as far as needed to keep the field being typed in above the keyboard. */
+  function revealField(smooth: boolean) {
+    var el = document.activeElement;
+    var vv = window.visualViewport;
+    if (!kbdOpen || !vv || !isTextField(el)) return;
+    var modal = el.closest<HTMLElement>('.modal');
+    var top = vv.offsetTop + 12;
+    var bottom = vv.offsetTop + vv.height - 20;
+    var delta = 0;
+    if (el === els.taskInput) {
+      // The field sticks to the top, so the list below it stays in sight.
+      delta = $('todayView').getBoundingClientRect().top - (parseFloat(getComputedStyle($('addRow')).top) || top);
+      if (delta < 0) return;
+    } else {
+      var box = (el.closest('.note-card, .reflection-card, .sync-enter-row') || el).getBoundingClientRect();
+      var writingAtEnd = el.selectionStart === el.value.length;
+      if (box.height > bottom - top) {
+        // Taller than the space: follow the end, leave the caret elsewhere to the browser.
+        if (writingAtEnd) delta = box.bottom - bottom;
+      } else if (box.bottom > bottom) delta = box.bottom - bottom;
+      else if (box.top < top) delta = box.top - top;
     }
+    if (Math.abs(delta) < 2) return;
+    (modal || window).scrollBy({ top: delta, behavior: smooth ? 'smooth' : 'instant' });
+  }
+
+  /* A task added while typing lands at the end of the list; keep it above the keyboard. */
+  function revealNewTask() {
+    var vv = window.visualViewport;
+    var row = els.taskList.lastElementChild;
+    if (!kbdOpen || !vv || !row) return;
+    // Leave room for the confirmation that floats above the keyboard.
+    var delta = row.getBoundingClientRect().bottom - (vv.offsetTop + vv.height - 80);
+    if (delta > 0) window.scrollBy({ top: delta, behavior: motionEnabled() ? 'smooth' : 'instant' });
   }
 
   if (window.visualViewport) {
     window.visualViewport.addEventListener('scroll', kbdSpace);
     window.visualViewport.addEventListener('resize', function () {
-      var flipped = kbdSpace();
-      if (flipped && kbdOpen) {
-        var el = document.activeElement;
-        if (el && !el.closest('.modal-backdrop') && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
-          var target = el;
-          setTimeout(function () {
-            if (document.activeElement === target) {
-              target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            }
-          }, 220);
-        }
-      }
+      kbdSpace();
+      if (editId) resizeEditText();
+      if (kbdOpen) revealSoon();
     });
     kbdSpace();
   }
 
-  document.addEventListener('focusin', function (e) {
-    if (isTyping(e.target)) bringFocusedIntoView(e.target as Element);
+  document.addEventListener('focusin', function () {
+    kbdSpace();
+    revealSoon();
+  });
+  document.addEventListener('focusout', function () { setTimeout(kbdSpace, 300); });
+  document.addEventListener('input', function (e) {
+    // The browser scrolls to the caret after this event and would cancel an earlier move.
+    if (kbdOpen && e.target !== els.taskInput) requestAnimationFrame(function () { revealField(false); });
   });
 
   /* ================= PWA ================= */
