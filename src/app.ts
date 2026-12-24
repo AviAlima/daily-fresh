@@ -11,7 +11,10 @@
   var savedState: AppState = JSON.parse(JSON.stringify(state));
   var activeDay = state.activeDay || currentDayKey();
   var currentView = 'today';
-  var doneOpen = false;
+  // Finished tasks stay in sight unless this device chose to fold them.
+  var DONE_FOLDED_KEY = 'daily-fresh-done-folded';
+  var doneOpen = true;
+  try { doneOpen = localStorage.getItem(DONE_FOLDED_KEY) !== '1'; } catch (e) { /* storage unavailable */ }
   var selectedCarry = new Set<string>();
   var celebratingTasks: Record<string, number> = Object.create(null);
   var editId: string | null = null;
@@ -816,7 +819,6 @@
     els.doneCount.textContent = done.length ? String(done.length) : '';
     var hasDone = done.length > 0;
     els.doneWrap.classList.toggle('hidden', !hasDone);
-    if (!hasDone) doneOpen = false;
     els.doneToggle.classList.toggle('open', doneOpen);
     els.doneList.classList.toggle('hidden', !doneOpen);
 
@@ -1337,6 +1339,7 @@
 
   els.doneToggle.addEventListener('click', function () {
     doneOpen = !doneOpen;
+    try { localStorage.setItem(DONE_FOLDED_KEY, doneOpen ? '0' : '1'); } catch (e) { /* storage unavailable */ }
     els.doneToggle.classList.toggle('open', doneOpen);
     els.doneList.classList.toggle('hidden', !doneOpen);
   });

@@ -94,6 +94,16 @@ function check(name: string, ok: boolean, extra?: unknown) {
     const backup = await page.waitForFunction(() => localStorage.getItem('daily-fresh-state-b1')!.includes('Wake up'), null, { timeout: 3000 }).then(() => true, () => false);
     check('the backup copy is still written', backup);
 
+    await page.evaluate(() => (document.querySelector('#taskList .task:last-child [data-check]') as HTMLElement).click());
+    const finished = page.locator('#doneList .task').filter({ hasText: 'Wake up' });
+    const inSight = await finished.waitFor({ state: 'visible', timeout: 3000 }).then(() => true, () => false);
+    check('a finished task stays visible under Completed', inSight);
+    await page.reload();
+    check('and is still visible after reopening the app', await finished.isVisible());
+    await page.click('#doneToggle');
+    await page.reload();
+    check('folding Completed is remembered', !(await finished.isVisible()) && await page.isVisible('#doneToggle'));
+
     check('no page errors', !errors.length, errors);
   } finally { await browser.close(); }
   if (failed) process.exitCode = 1;
