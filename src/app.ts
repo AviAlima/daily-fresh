@@ -113,7 +113,13 @@
     try {
       Logic.stampLocalChanges(state, savedState, Date.now());
       json = JSON.stringify(state);
-      localStorage.setItem(STORAGE_KEY, json);
+      try {
+        localStorage.setItem(STORAGE_KEY, json);
+      } catch (full) {
+        // Storage is full: today's data matters more than the spare copies and the log.
+        BACKUP_KEYS.concat('daily-fresh-sync-log-v1').forEach(function (key) { localStorage.removeItem(key); });
+        localStorage.setItem(STORAGE_KEY, json);
+      }
     } catch (e) {
       // Sync reads from storage, so an unsaved change must not be reported as sent.
       toast('Could not save on this device. Export a backup in Settings.');
@@ -125,6 +131,43 @@
     backupTimer = setTimeout(flushBackup, 600);
     if (undoEntry && !undoEntry.after) undoEntry.after = savedState.days;
     if (window.Sync && window.Sync.onLocalChange) window.Sync.onLocalChange();
+  }
+
+  /* ================= Daily copies ================= */
+
+  // One copy per day, taken before that day's first change. They live outside
+  // localStorage, which is small and is where the live data sits.
+  var DAILY_COPIES = 14;
+
+  function dailyStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+    return new Promise(function (resolve, reject) {
+      var open = indexedDB.open('daily-fresh-copies', 1);
+      open.onupgradeneeded = function () { open.result.createObjectStore('days'); };
+      open.onerror = function () { reject(open.error); };
+      open.onsuccess = function () {
+        var db = open.result;
+        var tx = db.transaction('days', mode);
+        var request = run(tx.objectStore('days'));
+        tx.oncomplete = function () { db.close(); resolve(request.result); };
+        tx.onerror = tx.onabort = function () { db.close(); reject(tx.error); };
+      };
+    });
+  }
+
+  function hasContent(days: Record<string, DayShape>) {
+    return Object.keys(days).some(function (key) { return days[key].tasks.length > 0 || !!days[key].note || !!days[key].reflection; });
+  }
+
+  async function keepDailyCopy(key: string, days: Record<string, DayShape>, replace?: boolean) {
+    if (!hasContent(days)) return;
+    var json = JSON.stringify(days);
+    try {
+      var keys = (await dailyStore('readonly', function (s) { return s.getAllKeys(); })).map(String).sort();
+      if (!replace && keys.includes(key)) return;
+      await dailyStore('readwrite', function (s) { return s.put(json, key); });
+      var extra = keys.filter(function (k) { return k !== key; }).slice(0, Math.max(0, keys.length - DAILY_COPIES + 1));
+      for (var old of extra) await dailyStore('readwrite', function (s) { return s.delete(old); });
+    } catch (e) { console.warn('Could not keep a daily copy', e); }
   }
 
   function reloadFromDisk() {
@@ -162,6 +205,7 @@
   function ensureDay(silent?: boolean) {
     var key = currentDayKey();
     if (activeDay === key) return;
+    keepDailyCopy(key, state.days);
     activeDay = key;
     state.activeDay = key;
     if (!state.days[key]) state.days[key] = newDayObj();
@@ -204,6 +248,7 @@
   function addTask(raw: string) {
     var lines = String(raw).split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
     if (!lines.length) return;
+    if (lines.length > 1) pushUndo();
     var day = today();
     lines.forEach(function (line) {
       var t = makeTask(line);
@@ -212,7 +257,8 @@
     });
     save();
     render();
-    toast(lines.length === 1 ? 'Task added' : lines.length + ' tasks added');
+    if (lines.length === 1) toast('Task added');
+    else toast(lines.length + ' tasks added', { label: 'Undo', fn: doUndo });
   }
 
   function removeTask(id: string) {
@@ -223,7 +269,7 @@
     if (day.focus === id) day.focus = null;
     if (!day.tombstones) day.tombstones = [];
     var removed = day.tasks[idx];
-    day.tombstones.push({ id: id, deletedAt: Date.now(), cf: removed && removed.carriedFrom ? { day: removed.carriedFrom.day, id: removed.carriedFrom.id } : null });
+    day.tombstones.push({ id: id, deletedAt: Date.now(), cf: removed && removed.carriedFrom ? { day: removed.carriedFrom.day, id: removed.carriedFrom.id } : null, t: Logic.trashed(removed) });
     day.tasks.splice(idx, 1);
     save();
     render();
@@ -634,6 +680,7 @@
       '<div class="swipe-cue" dir="ltr" aria-hidden="true"><span>Done</span><span>Tomorrow</span></div>' +
       '<div class="task-body">' +
       '<button class="check" data-check="' + t.id + '" aria-pressed="' + t.done + '" aria-label="' + escapeHtml((t.done ? 'Mark incomplete: ' : 'Complete: ') + t.text) + '">' + checkSvg() +
+      '<span class="save-mark" aria-hidden="true">' + checkSvg() + '</span>' +
       '<span class="burst" aria-hidden="true">' + petals + '</span></button>' +
       '<span class="task-text" dir="' + direction + '"><span>' + escapeHtml(t.text) + '</span></span>' +
       estChip +
@@ -670,7 +717,6 @@
     if (st.state === 'synced') return 'Saved to cloud — confirmed by the server';
     if (st.state === 'pending') return 'Syncing — waiting for server confirmation';
     if (st.state === 'error') return 'Sync failed — changes stay on this device; retrying';
-    if (st.state === 'desync') return 'Reconciling changes — saved on this device';
     if (st.state === 'stale') return st.online
       ? 'Reconnecting — server connection not yet confirmed'
       : 'Offline — changes stay on this device until you reconnect';
@@ -687,8 +733,6 @@
     var text = '';
     if (st.state === 'synced') {
       text = 'Synced';
-    } else if (st.state === 'desync') {
-      text = 'Reconciling';
     } else if (st.state === 'pending') {
       text = 'Syncing\u2026';
     } else if (st.state === 'error') {
@@ -696,9 +740,10 @@
     } else {
       text = st.online ? 'Reconnecting' : 'Offline';
     }
+    renderSaveMarks();
     // This runs every second: touch the page only when something changed.
     if (!pill.classList.contains(st.state)) {
-      pill.classList.remove('synced', 'pending', 'error', 'stale', 'desync');
+      pill.classList.remove('synced', 'pending', 'error', 'stale');
       pill.classList.add(st.state);
     }
     if (pill.title !== description) {
@@ -725,7 +770,7 @@
     els.syncBody.classList.toggle('hidden', !paired);
     els.syncPairWrap.style.display = paired ? 'none' : '';
     if (!paired) {
-      els.syncStatus.classList.remove('offline', 'desync');
+      els.syncStatus.classList.remove('offline');
       els.syncReveal.dataset.open = '0';
       els.syncReveal.textContent = 'Show code';
       els.syncCodeRow.classList.add('hidden');
@@ -735,11 +780,10 @@
       return;
     }
     var st = window.Sync.getStatus ? window.Sync.getStatus() : null;
-    els.syncStatus.classList.remove('offline', 'desync');
+    els.syncStatus.classList.remove('offline');
     if (st) {
       els.syncStatus.textContent = syncDescription(st);
       els.syncStatus.classList.toggle('offline', st.state === 'error' || st.state === 'stale');
-      els.syncStatus.classList.toggle('desync', st.state === 'desync');
     }
     var code = window.Sync.getCode();
     var codeChanged = els.syncCode.textContent !== code;
@@ -831,11 +875,38 @@
         ? (tasks.length === 1 ? 'Your one task is done.' : 'All ' + tasks.length + ' tasks done.')
         : open.length + ' to go' + (tasks.length > open.length ? ', ' + (tasks.length - open.length) + ' done' : '') + (planned ? '. About ' + fmtEstimate(planned).slice(1) + ' left.' : '.');
     window.Scene.update(tasks);
+    renderSaveMarks();
+    if (completed) renderDayComplete(tasks);
     $('swipeHint').classList.toggle('hidden', !open.length || !isTouchScreen() || swipeLearned);
 
     renderCarry();
     renderFocus();
     renderNote();
+  }
+
+  // A dot on a task that is only on this device; it turns into a tick once the server confirms it.
+  function renderSaveMarks() {
+    if (!window.Sync || !window.Sync.unsavedTasks) return;
+    var waiting = new Set(window.Sync.unsavedTasks(activeDay, today().tasks));
+    document.querySelectorAll<HTMLElement>('#todayView .task').forEach(function (row) {
+      var isWaiting = waiting.has(row.dataset.id || '');
+      if (isWaiting === row.classList.contains('unsaved')) return;
+      row.classList.toggle('unsaved', isWaiting);
+      row.classList.toggle('saved', !isWaiting);
+      if (!isWaiting) setTimeout(function () { row.classList.remove('saved'); }, 1800);
+    });
+  }
+
+  function renderDayComplete(tasks: TaskShape[]) {
+    setHtml($('dayBouquet'), tasks.slice(-9).map(function (t, i) {
+      return '<span style="--i:' + i + '">' + window.Scene.mini(t.id, 1) + '</span>';
+    }).join(''));
+    var minutes = tasks.reduce(function (sum, t) { return sum + (t.estimate || 0); }, 0);
+    var run = streak();
+    var facts = [tasks.length + (tasks.length === 1 ? ' task done' : ' tasks done')];
+    if (minutes) facts.push('About ' + fmtEstimate(minutes).slice(1) + ' of plans');
+    if (run > 1) facts.push(run + ' full days in a row');
+    setHtml($('dayFacts'), facts.map(function (f) { return '<li>' + f + '</li>'; }).join(''));
   }
 
   function greeting() {
@@ -946,7 +1017,7 @@
     renderCalendar();
 
     var keys = Object.keys(state.days)
-      .filter(function (k) { return k !== activeDay && state.days[k].tasks.length > 0; })
+      .filter(function (k) { return k !== activeDay && hasContent({ [k]: state.days[k] }); })
       .sort()
       .reverse();
     if (!openDays) openDays = new Set(keys.filter(function (k) { return k < activeDay; }).slice(0, 1));
@@ -993,9 +1064,9 @@
     }
     return (
       '<details class="day-card" data-day="' + k + '"' + (openDays && openDays.has(k) ? ' open' : '') + '>' +
-      '<summary>' + window.Scene.mini(k, done.length / tasks.length) +
+      '<summary>' + window.Scene.mini(k, tasks.length ? done.length / tasks.length : 0) +
       '<span class="day-name">' + fullDateLabel(k) + '</span>' +
-      '<span class="day-stats">' + (done.length === tasks.length ? 'All ' + tasks.length + ' done' : done.length + ' of ' + tasks.length + ' done') + '</span>' +
+      '<span class="day-stats">' + (!tasks.length ? 'Notes only' : done.length === tasks.length ? 'All ' + tasks.length + ' done' : done.length + ' of ' + tasks.length + ' done') + '</span>' +
       '</summary>' +
       '<ul>' + lis + '</ul>' +
       noteHtml(state.days[k].note, 'Notes') +
@@ -1031,9 +1102,10 @@
     for (var d = 1; d <= daysInMonth; d++) {
       var key = calKey(calView.y, calView.m, d);
       var st = dayStats(key);
+      var written = !!state.days[key] && hasContent({ [key]: state.days[key] });
       var cls = st.exists ? (st.ratio >= 1 ? 'has-all' : st.done ? 'has-part' : 'has-open') : 'has-none';
       var todayCls = key === activeDay ? ' today-cell' : '';
-      html += '<button type="button"' + (st.exists || key === activeDay ? '' : ' disabled') + ' class="cal-day ' + cls + todayCls + '" data-cal-day="' + key + '" title="' + fullDateLabel(key) + (st.total ? ': ' + st.done + ' of ' + st.total + ' done' : '') + '">' + d + '</button>';
+      html += '<button type="button"' + (written || key === activeDay ? '' : ' disabled') + ' class="cal-day ' + cls + todayCls + '" data-cal-day="' + key + '" title="' + fullDateLabel(key) + (st.total ? ': ' + st.done + ' of ' + st.total + ' done' : '') + '">' + d + '</button>';
     }
     setHtml(els.calGrid, html);
   }
@@ -1154,6 +1226,18 @@
 
   els.taskInput.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && !e.isComposing) addCurrentTask();
+  });
+
+  // A text field flattens a pasted list into one line; add it as separate tasks instead.
+  els.taskInput.addEventListener('paste', function (e) {
+    var pasted = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+    var lines = pasted.split(/\r?\n/).map(function (line) {
+      return line.replace(/^\s*(?:[-*\u2022]\s+|\d+[.)]\s+)?(?:\[[ xX]?\]\s*)?/, '').trim();
+    }).filter(Boolean);
+    if (lines.length < 2 || els.taskInput.value.trim()) return;
+    e.preventDefault();
+    addTask(lines.join('\n'));
+    revealNewTask();
   });
 
   function onTaskClick(e: MouseEvent) {
@@ -1369,14 +1453,12 @@
     if (!btn) return;
     var day = state.days[btn.dataset.delDay || ''];
     if (!day) return;
-    if (confirm('Delete this day from all your devices? This cannot be undone.')) {
+    if (confirm('Delete this day from all your devices? You can bring it back for 30 days from Recently deleted.')) {
       Logic.clearDay(day, Date.now());
       undoEntry = null;
       save();
-      // Older days live in archive documents, which a regular push does not touch.
-      if (window.Sync && window.Sync.sweepArchives) window.Sync.sweepArchives();
       render();
-      toast('Day deleted');
+      toast('Day moved to Recently deleted');
     }
   });
 
@@ -1405,6 +1487,68 @@
     calView.m++;
     if (calView.m > 11) { calView.m = 0; calView.y++; }
     renderCalendar();
+  });
+
+  /* ================= Recently deleted and daily copies ================= */
+
+  function sheetRow(title: string, detail: string, action: string, attrs: string) {
+    return '<div class="carry-choice restore-row" dir="' + textDirection(title) + '"><span class="carry-choice-copy"><span class="carry-day" dir="ltr">' + escapeHtml(detail) + '</span>' +
+      '<span class="carry-text" dir="auto">' + escapeHtml(title) + '</span></span><button type="button" class="timer-btn" ' + attrs + ' aria-label="' + escapeHtml(action + ': ' + title) + '">' + action + '</button></div>';
+  }
+
+  function openRestore(title: string, copy: string, rows: string, empty: string) {
+    $('restoreTitle').textContent = title;
+    $('restoreCopy').textContent = copy;
+    $('restoreList').innerHTML = rows || '<p class="carry-empty">' + empty + '</p>';
+    if ($('restoreModal').classList.contains('hidden')) showDialog('restoreModal');
+  }
+
+  function openTrash() {
+    var rows = Logic.trashList(state.days, Date.now()).map(function (entry) {
+      var kind = entry.item.kind === 'note' ? 'Notes, ' : entry.item.kind === 'reflection' ? 'What went well, ' : '';
+      return sheetRow(entry.item.text, kind + dayLabel(entry.day), 'Restore', 'data-restore="' + escapeHtml(entry.id) + '" data-restore-day="' + entry.day + '"');
+    }).join('');
+    openRestore('Recently deleted', 'Deleted tasks and notes stay here for 30 days.', rows, 'Nothing here. Anything you delete will wait here for 30 days.');
+  }
+
+  function openCopies() {
+    dailyStore('readonly', function (s) { return s.getAllKeys(); }).catch(function () { return []; }).then(function (keys) {
+      var rows = keys.map(String).sort().reverse().map(function (key) {
+        var day = key.slice(0, 10);
+        return sheetRow(key.length > 10 ? 'Before importing a backup' : 'Start of ' + fullDateLabel(day), dayLabel(day), 'Bring back', 'data-copy="' + escapeHtml(key) + '"');
+      }).join('');
+      openRestore('Daily copies', 'Brings back tasks and notes that are missing now. Nothing you have today is changed or removed.', rows, 'The first copy is made once you have something to keep.');
+    });
+  }
+
+  $('trashBtn').addEventListener('click', openTrash);
+  $('historyTrash').addEventListener('click', openTrash);
+  $('copiesBtn').addEventListener('click', openCopies);
+  $('restoreClose').addEventListener('click', function () { hideDialog('restoreModal'); });
+  $('restoreModal').addEventListener('click', function (e) {
+    if (e.target === $('restoreModal')) { hideDialog('restoreModal'); return; }
+    var button = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-restore], button[data-copy]');
+    if (!button) return;
+    undoEntry = null;
+    if (button.dataset.restore) {
+      var day = button.dataset.restoreDay || '';
+      if (!Logic.restoreTrash(state.days, day, button.dataset.restore, Date.now())) return;
+      save();
+      render();
+      openTrash();
+      toast('Restored to ' + dayLabel(day));
+      return;
+    }
+    button.disabled = true;
+    dailyStore('readonly', function (s) { return s.get(button!.dataset.copy || ''); }).then(function (json) {
+      var count = Logic.recoverMissing(state.days, JSON.parse(json), Date.now());
+      if (count) { save(); render(); }
+      hideDialog('restoreModal');
+      toast(count ? count + (count === 1 ? ' item' : ' items') + ' brought back' : 'Nothing is missing. You already have it all.');
+    }).catch(function () {
+      button!.disabled = false;
+      toast('Could not read this copy');
+    });
   });
 
   /* ================= Settings events ================= */
@@ -1599,7 +1743,7 @@
   els.syncStart.addEventListener('click', function () {
     els.syncStart.disabled = true;
     els.syncStatus.textContent = 'Pairing\u2026';
-    els.syncStatus.classList.remove('offline', 'desync');
+    els.syncStatus.classList.remove('offline');
     window.Sync.start().then(function () {
       render();
       toast('Sync started \u2014 scan or enter the code on your other device');
@@ -1616,7 +1760,7 @@
     if (!v.trim()) return;
     els.syncPairBtn.disabled = true;
     els.syncStatus.textContent = 'Pairing\u2026';
-    els.syncStatus.classList.remove('offline', 'desync');
+    els.syncStatus.classList.remove('offline');
     window.Sync.pair(v).then(function () {
       els.syncInput.value = '';
       render();
@@ -1694,6 +1838,7 @@
   });
 
   function eraseAll() {
+    dailyStore('readwrite', function (s) { return s.clear(); }).catch(function () {});
     undoEntry = null;
     state = {
       settings: state.settings,
@@ -1811,6 +1956,7 @@
         if (data && data.state) data = data.state;
         if (!Logic.isBackup(data)) throw new Error('invalid');
         undoEntry = null;
+        keepDailyCopy(currentDayKey() + ' before import', state.days, true);
         state = Logic.migrate(data);
         state.onboarded = true;
         activeDay = currentDayKey();
@@ -2059,12 +2205,14 @@
     var midY = rect.top + rect.height / 2;
     var list = dragged.parentElement;
     if (!list) return;
-    var targets = list.querySelectorAll('.task');
+    // Neighbours glide aside, so compare with where they will rest, not where they are mid-glide.
+    var targets = Array.from(list.querySelectorAll<HTMLElement>('.task'));
+    var origin = layoutTop - dragged.offsetTop;
+    var before = new Map(targets.map(function (el) { return [el, el.offsetTop] as const; }));
     var inserted = false;
     for (var i = 0; i < targets.length; i++) {
       if (targets[i] === dragged) continue;
-      var tr = targets[i].getBoundingClientRect();
-      if (midY < tr.top + tr.height / 2) {
+      if (midY < origin + targets[i].offsetTop + targets[i].offsetHeight / 2) {
         if (targets[i].previousElementSibling !== dragged) {
           list.insertBefore(dragged, targets[i]);
         }
@@ -2075,6 +2223,14 @@
     if (!inserted && list.lastElementChild !== dragged) {
       list.appendChild(dragged);
     }
+    if (motionEnabled()) targets.forEach(function (el) {
+      var shift = (before.get(el) || 0) - el.offsetTop;
+      if (el === dragged || !shift) return;
+      var current = new DOMMatrixReadOnly(getComputedStyle(el).transform).m42;
+      el.getAnimations().forEach(function (animation) { animation.cancel(); });
+      el.animate([{ transform: 'translateY(' + (shift + current) + 'px)' }, { transform: 'none' }], { duration: 200, easing: 'cubic-bezier(.2,.8,.2,1)' });
+      haptic(4);
+    });
     if (!dragIsTouch) edgeScroll(clientY);
   }
 
@@ -2307,7 +2463,7 @@
         else if (dialog.id === 'focusModal') closeFocusModal();
         else if (dialog.id === 'eraseModal') closeEraseModal();
         else if (dialog.id === 'carryModal') closeCarry();
-        else if (['carryIconModal', 'homeIconModal', 'homeIconSetupModal'].includes(dialog.id)) hideDialog(dialog.id);
+        else if (['carryIconModal', 'homeIconModal', 'homeIconSetupModal', 'restoreModal'].includes(dialog.id)) hideDialog(dialog.id);
       }
       if (e.key === 'Tab') {
         var controls = Array.from(dialog.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea, select, [tabindex="0"]')).filter(function (el) { return el.getClientRects().length > 0; });
@@ -2544,6 +2700,7 @@
     });
   }
 
+  keepDailyCopy(currentDayKey(), savedState.days);
   applyTheme();
   ensureDay(true);
   render();
@@ -2572,5 +2729,7 @@
     reloadFromDisk();
     render();
   });
+  // Ask the browser not to clear this app's data when the device runs low on space.
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
   tick();
 })();

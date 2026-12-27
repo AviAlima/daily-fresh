@@ -29,9 +29,8 @@ interface SyncModule {
     dirty: boolean;
     pending: boolean;
     pushAt: number;
-    desync: boolean;
     now: number;
-  }): 'off' | 'synced' | 'pending' | 'error' | 'stale' | 'desync';
+  }): 'off' | 'synced' | 'pending' | 'error' | 'stale';
   planSweep(state: AppState, remoteArchivesIn: ArchiveMap, now: number): ArchiveMap;
   planMigration(legacyDays: Record<string, DayShape>, now: number): { openDays: Record<string, DayShape>; archives: ArchiveMap };
 }

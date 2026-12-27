@@ -19,9 +19,10 @@
       });
       if (!day.fieldTs) day.fieldTs = {};
       (['note', 'focus', 'reflection'] as const).forEach(field => {
-        if (!same(day[field], before?.[field])) day.fieldTs[field] = next(day.fieldTs[field], before?.fieldTs?.[field]);
+        // A day opened for the first time is not an edit: stamping its empty note would erase the real one elsewhere.
+        if (!same(day[field] || '', before?.[field] || '')) day.fieldTs[field] = next(day.fieldTs[field], before?.fieldTs?.[field]);
       });
-      if (!same(day.tasks.map(t => t.id), before?.tasks.map(t => t.id))) {
+      if (!same(day.tasks.map(t => t.id), (before?.tasks || []).map(t => t.id))) {
         day.orderTs = next(day.orderTs, before?.orderTs);
       }
       (day.tombstones || []).forEach(tombstone => {
@@ -200,29 +201,106 @@
     return (d && id) ? d + ':' + id : dayKey + ':' + t.id;
   }
 
-  function dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>, fallbackKey?: string): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[] } {
-    const seenRoot: Record<string, boolean> = {};
-    const seenText: Record<string, boolean> = {};
-    let dropped = false;
-    const droppedIds: string[] = [];
-    const out: TaskShape[] = [];
+  // Two devices can carry the same task over separately. Keep one copy: always the
+  // smallest id, so that both devices keep the same one whatever their list order.
+  // Tasks that merely share their text are separate tasks and are never touched.
+  function dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>, fallbackKey?: string): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[]; trash: Record<string, TrashedItem> } {
+    const roots = new Map<TaskShape, string>();
+    const winners: Record<string, TaskShape> = {};
     tasks.forEach(function (t) {
-      if (!t || !t.id) { out.push(t); return; }
+      if (!t || !t.id) return;
       const root = rootOf(t, days, fallbackKey || '');
-      if (root) {
-        if (seenRoot[root]) { dropped = true; droppedIds.push(t.id); return; }
-        seenRoot[root] = true;
-      }
-      if (!t.done && t.text) {
-        const normText = t.text.trim().toLowerCase();
-        if (normText) {
-          if (seenText[normText]) { dropped = true; droppedIds.push(t.id); return; }
-          seenText[normText] = true;
-        }
-      }
-      out.push(t);
+      roots.set(t, root);
+      if (!winners[root] || t.id < winners[root].id) winners[root] = t;
     });
-    return { tasks: out, dropped: dropped, droppedIds: droppedIds };
+    const droppedIds: string[] = [];
+    const trash: Record<string, TrashedItem> = {};
+    const out = tasks.filter(function (t) {
+      const winner = roots.has(t) ? winners[roots.get(t)!] : t;
+      if (winner === t) return true;
+      droppedIds.push(t.id);
+      if (t.done && !winner.done) {
+        winner.done = true;
+        winner.doneAt = t.doneAt;
+        winner.ts = { ...winner.ts, done: Math.max(winner.ts?.done || 0, t.ts?.done || 0) + 1 };
+      }
+      if (t.text !== winner.text) trash[t.id] = trashed(t);
+      return false;
+    });
+    return { tasks: out, dropped: droppedIds.length > 0, droppedIds, trash };
+  }
+
+  /* ---------- Recently deleted ---------- */
+
+  const TRASH_MS = 30 * 86400000;
+
+  function trashed(t: TaskShape): TrashedItem {
+    return { kind: 'task', text: t.text, done: !!t.done, estimate: t.estimate || 0 };
+  }
+
+  function trashList(days: Record<string, DayShape>, now: number): { day: string; id: string; deletedAt: number; item: TrashedItem }[] {
+    const out: { day: string; id: string; deletedAt: number; item: TrashedItem }[] = [];
+    Object.keys(days).forEach(function (key) {
+      const live = new Set((days[key].tasks || []).map(function (t) { return t.id; }));
+      (days[key].tombstones || []).forEach(function (tb) {
+        if (tb && tb.t && !live.has(tb.id) && now - tb.deletedAt < TRASH_MS) out.push({ day: key, id: tb.id, deletedAt: tb.deletedAt, item: tb.t });
+      });
+    });
+    return out.sort(function (a, b) { return b.deletedAt - a.deletedAt; });
+  }
+
+  function joinText(a: string, b: string): string {
+    if (!a || b.includes(a)) return b;
+    if (!b || a.includes(b)) return a;
+    return a + '\n\n' + b;
+  }
+
+  function restoreTrash(days: Record<string, DayShape>, key: string, id: string, now: number): boolean {
+    const day = days[key];
+    const tb = day && (day.tombstones || []).find(function (x) { return x.id === id; });
+    if (!day || !tb || !tb.t) return false;
+    const at = Math.max(now, tb.deletedAt + 1);
+    if (tb.t.kind === 'task') {
+      day.tombstones = day.tombstones.filter(function (x) { return x.id !== id; });
+      day.tasks.push({
+        id, text: tb.t.text, done: tb.t.done, estimate: tb.t.estimate, order: day.tasks.length,
+        carriedFrom: tb.cf || null, created: new Date(now).toISOString(), doneAt: tb.t.done ? tb.deletedAt : null, ts: { text: at }
+      });
+    } else {
+      day[tb.t.kind] = joinText(day[tb.t.kind] || '', tb.t.text);
+      // A newer tombstone without the text takes it out of the list on every device.
+      day.tombstones = day.tombstones.map(function (x) { return x.id === id ? { id, deletedAt: at } : x; });
+    }
+    return true;
+  }
+
+  // Bring back whatever an earlier copy has and the current data lacks. Never removes or rewrites anything.
+  function recoverMissing(days: Record<string, DayShape>, earlier: Record<string, DayShape>, now: number): number {
+    const continued = new Set<string>();
+    const live = new Set<string>();
+    Object.keys(days).forEach(function (key) {
+      (days[key].tasks || []).forEach(function (t) { live.add(t.id); if (t.carriedFrom) continued.add(t.carriedFrom.id); });
+    });
+    let count = 0;
+    Object.keys(earlier).forEach(function (key) {
+      const old = earlier[key];
+      const day = days[key] || (days[key] = newDay());
+      if (!day.tombstones) day.tombstones = [];
+      (old.tasks || []).forEach(function (t) {
+        if (live.has(t.id) || continued.has(t.id)) return;
+        const tb = day.tombstones.find(function (x) { return x.id === t.id; });
+        const copy: TaskShape = JSON.parse(JSON.stringify(t));
+        copy.ts = { ...copy.ts, text: Math.max(now, (tb?.deletedAt || 0) + 1) };
+        copy.order = day.tasks.length;
+        day.tombstones = day.tombstones.filter(function (x) { return x.id !== t.id; });
+        day.tasks.push(copy);
+        count++;
+      });
+      (['note', 'reflection'] as const).forEach(function (field) {
+        if (!day[field] && old[field]) { day[field] = old[field]; count++; }
+      });
+    });
+    return count;
   }
 
   function carryCandidates(days: Record<string, DayShape>, activeDay: string): { day: string; task: TaskShape }[] {
@@ -306,7 +384,7 @@
         const at = Date.now();
         dd.droppedIds.forEach(function (id) {
           if (!s.days[k].tombstones.some(function (tb: any) { return tb && tb.id === id; })) {
-            s.days[k].tombstones.push({ id: id, deletedAt: at });
+            s.days[k].tombstones.push(dd.trash[id] ? { id: id, deletedAt: at, t: dd.trash[id] } : { id: id, deletedAt: at });
           }
         });
       }
@@ -332,7 +410,10 @@
   function clearDay(day: DayShape, now: number): void {
     const gone = new Set(day.tasks.map(t => t.id));
     day.tombstones = (day.tombstones || []).filter(t => !gone.has(t.id))
-      .concat(day.tasks.map(t => ({ id: t.id, deletedAt: now, cf: t.carriedFrom })));
+      .concat(day.tasks.map(t => ({ id: t.id, deletedAt: now, cf: t.carriedFrom, t: trashed(t) })));
+    (['note', 'reflection'] as const).forEach(kind => {
+      if (day[kind]) day.tombstones.push({ id: kind + '-' + now, deletedAt: now, t: { kind, text: day[kind], done: false, estimate: 0 } });
+    });
     day.tasks = [];
     day.note = '';
     day.reflection = '';
@@ -414,6 +495,12 @@
     migrate,
     undoChange,
     clearDay,
+    trashed,
+    trashList,
+    restoreTrash,
+    recoverMissing,
+    joinText,
+    TRASH_MS,
     isBackup
   };
 

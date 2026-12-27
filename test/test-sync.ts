@@ -64,7 +64,6 @@ const statusBase = {
   dirty: false,
   pending: false,
   pushAt: 0,
-  desync: false,
   now: 100000,
 };
 check('off when unpaired or not ready', () => {
@@ -73,7 +72,7 @@ check('off when unpaired or not ready', () => {
   assert.equal(S.statusState({ ...statusBase, ready: false }), 'off');
 });
 check('error wins over every live state', () => {
-  assert.equal(S.statusState({ ...statusBase, error: 'boom', desync: true }), 'error');
+  assert.equal(S.statusState({ ...statusBase, error: 'boom', pending: true }), 'error');
   assert.equal(S.statusState({ ...statusBase, error: 'boom', dirty: true, pushAt: 500 }), 'error');
 });
 check('stale when no recent server contact', () => {
@@ -87,14 +86,8 @@ check('offline means stale regardless of contact (a device that cannot reach the
 check('stale beats pending push without contact', () => {
   assert.equal(S.statusState({ ...statusBase, online: false, lastContact: 0, dirty: true, pushAt: 90000 }), 'stale');
 });
-check('desync flag wins over pending work', () => {
-  assert.equal(S.statusState({ ...statusBase, desync: true, dirty: true, pushAt: 90000 }), 'desync');
-});
 check('long-unconfirmed push stays pending (waiting for confirmation is not desync)', () => {
   assert.equal(S.statusState({ ...statusBase, pushAt: 96000 }), 'pending');
-});
-check('desync only via the explicit flag (echo reconcile escalation)', () => {
-  assert.equal(S.statusState({ ...statusBase, pushAt: 96000, desync: true }), 'desync');
 });
 check('active push remains pending before server confirmation', () => {
   assert.equal(S.statusState({ ...statusBase, pushAt: 99900 }), 'pending');
@@ -166,43 +159,6 @@ check('dedupeDay leaves single-task days untouched', () => {
   assert.ok(!res.dropped);
   assert.equal(res.tasks.length, 1);
 });
-check('dedupeDay drops uncompleted same-text tasks even without carriedFrom', () => {
-  const days = st({ days: {
-    '2026-08-14': day({ tasks: [
-      T('t1', 'Renew license'),
-      T('t2', 'Renew license'),
-      T('t3', 'Renew license')
-    ] })
-  }}).days;
-  const res = S.dedupeDay(days['2026-08-14'].tasks, days);
-  assert.ok(res.dropped);
-  assert.equal(res.tasks.length, 1);
-  assert.equal(res.tasks[0].id, 't1');
-});
-check('dedupeDay text match is case/whitespace insensitive', () => {
-  const days = st({ days: {
-    '2026-08-14': day({ tasks: [T('t1', '  Call Mom  '), T('t2', 'call mom')] })
-  }}).days;
-  const res = S.dedupeDay(days['2026-08-14'].tasks, days);
-  assert.equal(res.tasks.length, 1);
-});
-check('dedupeDay keeps completed tasks regardless of duplicate text', () => {
-  const days = st({ days: {
-    '2026-08-14': day({ tasks: [
-      Object.assign(T('t1', 'Buy milk'), { done: true, doneAt: 100 }),
-      T('t2', 'Buy milk')
-    ] })
-  }}).days;
-  const res = S.dedupeDay(days['2026-08-14'].tasks, days);
-  assert.equal(res.tasks.length, 2);
-});
-check('dedupeDay does not dedupe distinct texts', () => {
-  const days = st({ days: {
-    '2026-08-14': day({ tasks: [T('t1', 'A'), T('t2', 'B'), T('t3', 'A done later?')] })
-  }}).days;
-  const res = S.dedupeDay(days['2026-08-14'].tasks, days);
-  assert.equal(res.tasks.length, 3);
-});
 check('local task absent remotely is kept', () => {
   const local = day({ tasks: [T('l', 'local only', { done: 1 })], fieldTs: {} });
   const remote = day({ tasks: [T('r', 'remote', { done: 1 })], fieldTs: {} });
@@ -268,24 +224,6 @@ check('pushDay includes tombstones', () => {
   const remote = day({ tasks: [T('g', 'gone', {})] });
   const doc = S.pushDay(local, remote, Date.now());
   assert.equal(doc.tombstones.length, 1);
-});
-check('duplicate dropped by dedupe is tombstoned so the cloud cannot resurrect it', () => {
-  const origin = T('orig', 'the task');
-  const mkCopy = (id: string) => ({ ...T(id, 'the task'), carriedFrom: { day: '2026-08-08', id: 'orig' } });
-  const remoteDay = day({ tasks: [origin, mkCopy('c1'), mkCopy('c2')] });
-  const local = day({ tasks: [origin] });
-  const merged = S.mergeDay(local, remoteDay);
-  const dd = (global as any).Logic.dedupeDay(merged.day.tasks, {}, '');
-  assert.ok(dd.dropped);
-  assert.equal(dd.tasks.length, 1);
-  const healed: DayShape = {
-    ...day({ tasks: dd.tasks }),
-    tombstones: dd.droppedIds.map((id: string) => ({ id, deletedAt: Date.now() }))
-  };
-  const doc = S.pushDay(healed, remoteDay, Date.now());
-  assert.equal(doc.tasks.length, 1, 'pushed day must not contain the tombstoned duplicates');
-  const again = S.mergeDay(healed, doc);
-  assert.equal(again.day.tasks.length, 1, 'merged day stays single-copy across cycles');
 });
 check('pushDay: remote tombstone blocks stale copy but allows undo (newer ts)', () => {
   const local = day({

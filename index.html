@@ -113,8 +113,10 @@
       </div>
 
       <div class="day-complete hidden" id="dayCompleteCard">
+        <div class="day-bouquet" id="dayBouquet" aria-hidden="true"></div>
         <div class="day-complete-title">Everything is in bloom</div>
         <div class="day-complete-sub">You finished the whole list. Enjoy the rest of today.</div>
+        <ul class="day-facts" id="dayFacts"></ul>
       </div>
 
       <div class="reflection-card hidden" id="reflectionCard">
@@ -177,6 +179,7 @@
       </div>
 
       <div id="historyList"></div>
+      <button class="timer-btn history-trash" id="historyTrash">Recently deleted</button>
       <div class="empty" id="emptyHistory">
         <h3>No past days yet</h3>
         <p>Each day you finish is kept here, along with anything left undone.</p>
@@ -291,6 +294,14 @@
         <summary><span class="settings-group-title">Backup and data</span><span class="settings-group-hint">Export, restore, or erase your data</span></summary>
         <div class="settings-group-content">
           <div class="setting-row">
+            <div class="setting-label"><span>Recently deleted</span><span class="setting-sub">Tasks and notes from the last 30 days</span></div>
+            <button class="timer-btn" id="trashBtn">Open</button>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label"><span>Daily copies</span><span class="setting-sub">Kept on this device for 14 days</span></div>
+            <button class="timer-btn" id="copiesBtn">Open</button>
+          </div>
+          <div class="setting-row">
             <div class="setting-label"><span>Backup</span><span class="setting-sub">Export or restore your data as JSON</span></div>
             <div class="backup-btns settings-actions"><button class="timer-btn" id="exportBtn">Export</button><button class="timer-btn" id="importBtn">Import</button><input type="file" id="importFile" accept=".json,application/json" hidden></div>
           </div>
@@ -352,6 +363,17 @@
       <button class="timer-btn" id="carryAll">Bring all</button>
       <button class="timer-btn primary" id="carrySelected" disabled>Add selected</button>
     </div>
+  </div>
+</div>
+
+<div class="modal-backdrop hidden" id="restoreModal">
+  <div class="modal carry-sheet" role="dialog" aria-modal="true" aria-labelledby="restoreTitle">
+    <div class="carry-sheet-head">
+      <button class="modal-close" id="restoreClose" aria-label="Close">&times;</button>
+      <h2 id="restoreTitle"></h2>
+      <p id="restoreCopy"></p>
+    </div>
+    <div class="carry-list restore-list" id="restoreList"></div>
   </div>
 </div>
 

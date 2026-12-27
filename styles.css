@@ -175,7 +175,7 @@ html.dialog-open, html.no-scroll-drag { overflow: hidden; }
 .carry-badge { position: absolute; top: -3px; right: -3px; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-size: 12px; font-weight: 700; line-height: 20px; text-align: center; }
 .sync-pill { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 16px 0 14px; border-radius: 22px; font-size: 14px; font-weight: 600; }
 .sync-indicator { width: 9px; height: 9px; border-radius: 50%; background: #58d68a; transition: background .3s; }
-.sync-pill.pending .sync-indicator, .sync-pill.desync .sync-indicator { background: #ffd257; animation: pulse 1s ease-in-out infinite alternate; }
+.sync-pill.pending .sync-indicator { background: #ffd257; animation: pulse 1s ease-in-out infinite alternate; }
 .sync-pill.error .sync-indicator { background: #ff6b5e; }
 .sync-pill.stale .sync-indicator { background: transparent; box-shadow: inset 0 0 0 2px currentColor; }
 
@@ -242,6 +242,12 @@ html:not([data-view="today"]) .orb { bottom: 48px; }
 .check:active { transform: scale(.82); }
 .done .check { background: var(--accent); box-shadow: none; }
 .done .check svg { stroke-dashoffset: 0; }
+.save-mark { position: absolute; right: -5px; bottom: -4px; display: grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; background: var(--dim); box-shadow: 0 0 0 2px var(--bg); opacity: 0; transform: scale(.3); transition: opacity .25s, transform .35s var(--spring), background .25s; pointer-events: none; }
+.check .save-mark svg { width: 10px; height: 10px; stroke: var(--bg); stroke-width: 4; stroke-dashoffset: 24; }
+/* A quick save shows no dot at all; only a wait worth knowing about does. */
+.unsaved .save-mark { opacity: 1; transform: scale(.6); transition-delay: 1.2s; }
+.saved .save-mark { background: var(--accent); opacity: 1; transform: none; }
+.saved .check .save-mark svg { stroke: var(--on-accent); stroke-dashoffset: 0; }
 .burst { position: absolute; inset: 0; pointer-events: none; }
 .burst i { position: absolute; left: 50%; top: 50%; width: 9px; height: 15px; margin: -7.5px -4.5px; border-radius: 50% 50% 46% 46%; background: var(--p1); opacity: 0; transform: rotate(var(--a)); }
 .burst i:nth-child(3n) { background: var(--p2); } .burst i:nth-child(3n + 1) { background: var(--p3); }
@@ -281,6 +287,11 @@ html:not([data-view="today"]) .orb { bottom: 48px; }
 .done-list { animation: rise .35s var(--ease); }
 
 .day-complete { padding: 24px 10px 4px; animation: rise .7s var(--ease); }
+.day-bouquet { display: flex; align-items: flex-end; min-height: 78px; margin-bottom: 12px; }
+.day-bouquet span { flex: 0 1 46px; min-width: 0; transform-origin: 50% 100%; animation: grow .9s calc(var(--i) * 90ms) var(--spring) backwards; }
+.day-bouquet .mini-plant { display: block; width: 100%; height: auto; }
+.day-facts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.day-facts li { padding: 6px 14px; border-radius: 16px; background: var(--accent-soft); font-size: 15px; font-weight: 600; }
 .day-complete-title { font-size: 28px; }
 .day-complete-sub { margin-top: 4px; color: var(--dim); }
 .note-card, .reflection-card { margin-top: 22px; padding: 14px 18px 16px; border-radius: var(--r); background: var(--surface); transition: box-shadow .25s; }
@@ -404,7 +415,7 @@ input:focus-visible + .slider { outline: 3px solid var(--accent); outline-offset
 .sync-panel-head { display: grid; gap: 6px; }
 .sync-panel-head > div { display: grid; }
 .sync-status { color: var(--accent); font-size: 15px; font-weight: 600; }
-.sync-status.offline, .sync-status.desync { color: var(--danger); }
+.sync-status.offline { color: var(--danger); }
 .sync-controls { display: grid; gap: 14px; margin-top: 14px; }
 .sync-controls:not(:has(> :not(.hidden, [style*="none"]))) { display: none; }
 #syncStartWrap .timer-btn { width: 100%; }
@@ -460,6 +471,11 @@ input:focus-visible + .slider { outline: 3px solid var(--accent); outline-offset
 .carry-choice[dir="rtl"] .carry-day { text-align: right; }
 .carry-text { font-size: 17px; overflow-wrap: anywhere; text-align: start; }
 .carry-empty { padding: 20px 8px 30px; color: var(--dim); }
+.restore-list { padding-bottom: calc(20px + env(safe-area-inset-bottom, 0px)); }
+.restore-row { justify-content: space-between; gap: 12px; padding: 10px 8px; }
+.restore-row .carry-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.restore-row .timer-btn { flex: none; }
+.history-trash { margin: 18px 0 0; }
 .carry-sheet-actions { display: flex; gap: 8px; padding: 14px 0 calc(20px + env(safe-area-inset-bottom, 0px)); }
 .carry-sheet-actions > * { flex: 1; }
 

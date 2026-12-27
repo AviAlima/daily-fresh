@@ -28,7 +28,7 @@ interface SyncApi {
   isDirty(): boolean;
   getSyncError(): string | null;
   getStatus(): {
-    state: 'off' | 'synced' | 'pending' | 'error' | 'stale' | 'desync';
+    state: 'off' | 'synced' | 'pending' | 'error' | 'stale';
     lastContact: number;
     online: boolean;
     dirty: boolean;
@@ -39,7 +39,7 @@ interface SyncApi {
   pair(code: string): Promise<unknown>;
   unpair(): void;
   onLocalChange(): void;
-  sweepArchives(): Promise<boolean>;
+  unsavedTasks(day: string, tasks: TaskShape[]): string[];
   onStatus(cb: () => void): void;
 }
 
@@ -72,7 +72,13 @@ interface LogicApi {
   greeting(now: Date, name: string): string;
   rootOf(t: TaskShape, days: Record<string, DayShape>, dayKey: string): string;
   tombCf(days: Record<string, DayShape>, day: string, id: string): CarriedFrom | null;
-  dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>, fallbackKey?: string): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[] };
+  dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>, fallbackKey?: string): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[]; trash: Record<string, TrashedItem> };
+  TRASH_MS: number;
+  trashed(t: TaskShape): TrashedItem;
+  trashList(days: Record<string, DayShape>, now: number): { day: string; id: string; deletedAt: number; item: TrashedItem }[];
+  restoreTrash(days: Record<string, DayShape>, key: string, id: string, now: number): boolean;
+  recoverMissing(days: Record<string, DayShape>, earlier: Record<string, DayShape>, now: number): number;
+  joinText(a: string, b: string): string;
   carryCandidates(days: Record<string, DayShape>, activeDay: string): { day: string; task: TaskShape }[];
   migrate(p: unknown): AppState;
   isBackup(data: unknown): boolean;

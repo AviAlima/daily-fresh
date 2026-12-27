@@ -13,6 +13,8 @@ interface Device { ctx: any; page: any; label: string; }
 
 async function newDevice(browser: any, label: string): Promise<Device> {
   const ctx = await browser.newContext();
+  // Settings groups start folded.
+  await ctx.addInitScript(() => document.addEventListener('DOMContentLoaded', () => document.querySelectorAll('details').forEach((d) => { d.open = true; })));
   const page = await ctx.newPage();
   page.on('pageerror', (e: any) => console.log('  [' + label + ' pageerror] ' + e.message));
   page.on('dialog', (d: any) => d.accept());
@@ -135,7 +137,7 @@ async function longPress(page: any, selector: string) {
   const pill = async (d: Device) => d.page.$eval('#syncStatus', (el: any) => el.textContent);
   await sleep(3000);
   const liveAfterSettle = await pill(desk);
-  check('pill says Live after a clean round trip', /Live/.test(liveAfterSettle), liveAfterSettle);
+  check('status says saved after a clean round trip', /Saved to cloud/.test(liveAfterSettle), liveAfterSettle);
   await ph.ctx.setOffline(true);
   await sleep(3000);
   const pillOffline = await pill(ph);
@@ -143,7 +145,7 @@ async function longPress(page: any, selector: string) {
   await ph.ctx.setOffline(false);
   await sleep(6000);
   const pillBack = await pill(ph);
-  check('pill recovers to Live on reconnect', /Live/.test(pillBack), pillBack);
+  check('pill recovers on reconnect', /Saved to cloud/.test(pillBack), pillBack);
 
   // ---- Undo of a carry must be sync-safe (echo cannot resurrect it) ----
   await desk.page.evaluate(() => {
@@ -161,6 +163,7 @@ async function longPress(page: any, selector: string) {
   await desk.page.click('#carryToggle');
   await sleep(250);
   await desk.page.click('#carryList [data-carry]');
+  await desk.page.click('#carrySelected');
   await sleep(1500);
   const phCarried = await openTasks(ph.page);
   check('carried task reached the phone', phCarried.includes('Carry undo chore'), JSON.stringify(phCarried));

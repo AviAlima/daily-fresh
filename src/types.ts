@@ -24,6 +24,15 @@ interface Tombstone {
   deletedAt: number;
   /** carriedFrom of the removed task, kept so carriedFrom chains survive postpone/delete */
   cf?: CarriedFrom | null;
+  /** what was deleted, kept for a while so it can be restored on any device */
+  t?: TrashedItem;
+}
+
+interface TrashedItem {
+  kind: 'task' | 'note' | 'reflection';
+  text: string;
+  done: boolean;
+  estimate: number;
 }
 
 interface DayShape {

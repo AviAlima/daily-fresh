@@ -47,8 +47,6 @@ let syncLog: SyncLogEntry[] | null = null;
 let dirty = false;
 let localRevision = 0;
 let flushing = false;
-let confirmReadInFlight = false;
-let lastConfirmAttempt = 0;
 let lastNotifiedState = '';
 let syncEpoch = 0;
 let listenerRetryTimer: number | null = null;
@@ -56,6 +54,7 @@ const pendingBySource = { open: false, archive: false, meta: false };
 const listenerErrors: Record<string, string> = {};
 
 function markDirty(): void { dirty = true; localRevision++; }
+function isOnline(): boolean { return syncState.online !== false && (typeof navigator === 'undefined' || navigator.onLine !== false); }
 function updatePending(source: keyof typeof pendingBySource, pending: boolean): void {
   pendingBySource[source] = pending;
   pendingSyncWrites = Object.values(pendingBySource).some(Boolean);
@@ -72,25 +71,22 @@ function listenerFailed(source: string, err: any): void {
 }
 let syncError: string | null = null;
 let syncState: any = { online: true };
-let pushInFlight: { fg: string; at: number; days: Record<string, DayShape> } | null = null;
-let confirmTimer: number | null = null;
+let pushAt = 0;
+let flushAttempt = 0;
+let flushFailures = 0;
+let healTries = 0;
 let lastFlushTs = 0;
-let syncDesync = false;
 
 /* ================= Server contact tracking ================= */
 
 const STALE_MS = 60000;
 const HEARTBEAT_MS = 30000;
-const OUT_OF_SYNC_MS = 8000;
+const PUSH_TIMEOUT_MS = 20000;
+const MAX_HEAL_TRIES = 3;
 let lastContact = 0;
 let pendingSyncWrites = false;
-// Consecutive times the server state differed from our pushed state during
-// confirmation. Another device writing meanwhile is NORMAL convergence — we
-// reconcile (merge + re-push) instead of declaring desync. Only persistent
-// mismatch escalates to a real desync.
-let echoMisses = 0;
 
-type SyncStatusState = 'off' | 'synced' | 'pending' | 'error' | 'stale' | 'desync';
+type SyncStatusState = 'off' | 'synced' | 'pending' | 'error' | 'stale';
 
 function statusState(input: {
   st: SyncState | null;
@@ -101,16 +97,14 @@ function statusState(input: {
   dirty: boolean;
   pending: boolean;
   pushAt: number;
-  desync: boolean;
   now: number;
 }): SyncStatusState {
-  const { st, ready, error, online, lastContact: contact, dirty, pending, pushAt, desync, now } = input;
+  const { st, ready, error, online, lastContact: contact, dirty, pending, pushAt, now } = input;
   if (!st || !st.paired || !ready) return 'off';
   if (error) return 'error';
   if (online === false) return 'stale';
   const fresh = contact > 0 && now - contact <= STALE_MS;
   if (!fresh) return 'stale';
-  if (desync) return 'desync';
   if (dirty || pending || pushAt > 0) return 'pending';
   return 'synced';
 }
@@ -164,8 +158,8 @@ function readLocal(): AppState | null {
   try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null') as AppState | null; } catch (e) { return null; }
 }
 
-function writeLocal(s: AppState): void {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(s)); } catch (e) {}
+function writeLocal(s: AppState): boolean {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(s)); return true; } catch (e) { return false; }
 }
 
 /* ================= Sync log ================= */
@@ -186,7 +180,8 @@ function logEvent(type: string, msg: string, data?: unknown): void {
   if (log.length > MAX_LOG) log.splice(0, log.length - MAX_LOG);
   try { localStorage.setItem(LOG_KEY, JSON.stringify(log)); } catch (e) {}
   const st = getSync();
-  if (db && st && st.paired) {
+  // The cloud copy exists for troubleshooting; routine events would only eat into the write quota.
+  if (/error|retry|migrate/.test(type) && db && st && st.paired) {
     try {
       db.collection('users/' + st.hash + '/logs').add(entry).catch(function () {});
     } catch (e) {}
@@ -256,35 +251,24 @@ function cloneCf(cf: CarriedFrom | null | undefined): CarriedFrom | null {
   return cf ? { day: cf.day, id: cf.id } : null;
 }
 
-function tombOut(id: string, deletedAt: number, cf: CarriedFrom | null): Tombstone {
-  // Keep the legacy shape when there is no chain link so existing payloads
-  // and tests stay byte-identical.
-  return cf ? { id, deletedAt, cf } : { id, deletedAt };
+function tombOut(t: Tombstone): Tombstone {
+  // Optional fields are left out when empty: Firestore rejects undefined.
+  const out: Tombstone = { id: t.id, deletedAt: t.deletedAt };
+  if (t.cf) out.cf = cloneCf(t.cf);
+  if (t.t && Date.now() - t.deletedAt < Logic.TRASH_MS) out.t = { kind: t.t.kind, text: t.t.text, done: !!t.t.done, estimate: t.t.estimate || 0 };
+  return out;
 }
 
 function mergeTombstones(a: Tombstone[] | undefined, b: Tombstone[] | undefined): Tombstone[] {
   const byId: Record<string, Tombstone> = {};
-  (a || []).forEach((t) => {
-    if (!t || !t.id) return;
-    byId[t.id] = tombOut(t.id, t.deletedAt, cloneCf(t.cf));
-  });
-  (b || []).forEach((t) => {
+  (a || []).concat(b || []).forEach((t) => {
     if (!t || !t.id) return;
     const cur = byId[t.id];
-    if (!cur) {
-      byId[t.id] = tombOut(t.id, t.deletedAt, cloneCf(t.cf));
-      return;
-    }
-    // Newest deletion wins; on a tie prefer the entry that keeps the chain link.
-    if (t.deletedAt > cur.deletedAt || (t.deletedAt === cur.deletedAt && t.cf && !cur.cf)) {
-      cur.deletedAt = t.deletedAt;
-      byId[t.id] = tombOut(t.id, t.deletedAt, cloneCf(t.cf));
-    }
+    // Newest deletion wins; on a tie keep the chain link and the restorable copy from either side.
+    if (!cur || t.deletedAt > cur.deletedAt) byId[t.id] = tombOut(t);
+    else if (t.deletedAt === cur.deletedAt) byId[t.id] = tombOut({ ...t, cf: cur.cf || t.cf, t: cur.t || t.t });
   });
-  const out: Tombstone[] = [];
-  Object.keys(byId).forEach((id) => { out.push(byId[id]); });
-  out.sort((a, b) => { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; });
-  return out;
+  return Object.keys(byId).sort().map((id) => byId[id]);
 }
 
 function isTombstoned(list: Tombstone[], id: string, ts: TsMap | null): boolean {
@@ -294,13 +278,21 @@ function isTombstoned(list: Tombstone[], id: string, ts: TsMap | null): boolean 
 
 /* ================= Merge engine ================= */
 
+// Same timestamp, different value: every device must pick the same side.
+function remoteWins(localTs: number, remoteTs: number, local: unknown, remote: unknown): boolean {
+  if (localTs !== remoteTs) return remoteTs > localTs;
+  return canon(remote) > canon(local);
+}
+
 function mergeTask(lt: TaskShape, rt: TaskShape): { task: TaskShape; changed: boolean } {
   let changed = false;
   const out = cloneTask(lt);
   const lts = lt.ts || {};
   const rts = rt.ts || {};
   FIELDS.forEach((f) => {
-    if ((rts[f] || 0) > (lts[f] || 0)) {
+    // Position ties are settled by the day's orderTs, not here.
+    if (f === 'order' ? (rts[f] || 0) > (lts[f] || 0) : remoteWins(lts[f] || 0, rts[f] || 0, lt[f] ?? null, rt[f] ?? null)) {
+      if (f === 'done') out.doneAt = rt.doneAt || null;
       if (f === 'carriedFrom') {
         out.carriedFrom = rt.carriedFrom ? { day: rt.carriedFrom.day, id: rt.carriedFrom.id } : null;
       } else {
@@ -310,7 +302,6 @@ function mergeTask(lt: TaskShape, rt: TaskShape): { task: TaskShape; changed: bo
       changed = true;
     }
   });
-  if ((rts.done || 0) > (lts.done || 0)) out.doneAt = rt.doneAt || null;
   if (!out.ts) out.ts = {};
   Object.keys(rts).forEach((k) => {
     if ((rts[k] || 0) > ((out.ts as TsMap)[k] || 0)) (out.ts as TsMap)[k] = rts[k];
@@ -331,9 +322,9 @@ function mergeDay(local: DayShape, remote: DayShape): { day: DayShape; changed: 
   };
   const rft = remote.fieldTs || {};
   (['note', 'focus', 'reflection'] as Array<'note' | 'focus' | 'reflection'>).forEach((f) => {
-    if ((rft[f] || 0) > (day.fieldTs[f] || 0)) {
+    if (remoteWins(day.fieldTs[f] || 0, rft[f] || 0, day[f] || '', remote[f] || '')) {
       day[f] = remote[f] || '';
-      day.fieldTs[f] = rft[f];
+      day.fieldTs[f] = rft[f] || 0;
       changed = true;
     }
   });
@@ -431,32 +422,6 @@ function isRecentDay(day: string, now: number): boolean {
   return day >= dayKey(begin);
 }
 
-function pushDiff(days: Record<string, DayShape>, remote: Record<string, DayShape>): string {
-  const parts: string[] = [];
-  const keys = Object.keys(days).sort();
-  keys.forEach((k) => {
-    const d = days[k];
-    const r = remote[k];
-    if (!r) { parts.push(k + ':missing-remote'); return; }
-    const lt = d.tasks || [], rt = r.tasks || [];
-    const lIds = lt.map((t) => { return t.id; });
-    const rIds = rt.map((t) => { return t.id; });
-    if (lIds.join('|') !== rIds.join('|')) parts.push(k + ':ids[' + lIds.length + 'v' + rIds.length + ']');
-    lt.forEach((t) => {
-      const rt2 = rt.filter((x) => { return x.id === t.id; })[0];
-      if (!rt2) return;
-      const lts = JSON.stringify(t.ts || {}), rts = JSON.stringify(rt2.ts || {});
-      if (lts !== rts) parts.push(k + '/' + t.id + ':ts');
-      if (t.done !== rt2.done) parts.push(k + '/' + t.id + ':done');
-      if (t.text !== rt2.text) parts.push(k + '/' + t.id + ':text');
-    });
-    if ((d.orderTs || 0) !== (r.orderTs || 0)) parts.push(k + ':orderTs ' + d.orderTs + 'v' + r.orderTs);
-    if (JSON.stringify(d.fieldTs || {}) !== JSON.stringify(r.fieldTs || {})) parts.push(k + ':fieldTs');
-    if ((d.tombstones || []).length !== (r.tombstones || []).length) parts.push(k + ':tombs ' + (d.tombstones || []).length + 'v' + (r.tombstones || []).length);
-  });
-  return parts.join(', ') || 'same';
-}
-
 function buildOpen(state: AppState, now: number): Record<string, DayShape> {
   const out: Record<string, DayShape> = {};
   Object.keys(state.days || {}).forEach((k) => {
@@ -529,14 +494,75 @@ function planMigration(legacyDays: Record<string, DayShape>, now: number): {
   return { openDays, archives };
 }
 
+// Does this device hold anything the cloud copy lacks?
+function dayBehind(local: DayShape, remote: DayShape | undefined): boolean {
+  const r = remote || newDay();
+  const newer = (lt: number | undefined, rt: number | undefined, l: unknown, v: unknown) =>
+    (lt || 0) > (rt || 0) || ((lt || 0) === (rt || 0) && canon(l) > canon(v));
+  if ((['note', 'focus', 'reflection'] as const).some((f) => newer(local.fieldTs?.[f], r.fieldTs?.[f], local[f] || '', r[f] || '') && (local[f] || '') !== (r[f] || ''))) return true;
+  if ((local.tombstones || []).some((t) => {
+    const rt = tombstoneOf(r.tombstones || [], t.id);
+    return !rt ? !(r.tasks || []).every((x) => x.id !== t.id) || !!t.t || !!t.cf : t.deletedAt > rt.deletedAt;
+  })) return true;
+  const remoteTasks: Record<string, TaskShape> = {};
+  (r.tasks || []).forEach((t) => { remoteTasks[t.id] = t; });
+  return (local.tasks || []).some((t) => taskBehind(t, remoteTasks[t.id]) && !isTombstoned(r.tombstones || [], t.id, t.ts));
+}
+
+function taskBehind(local: TaskShape, remote: TaskShape | undefined): boolean {
+  if (!remote) return true;
+  return FIELDS.some((f) => f !== 'order' && !deepEq(local[f] ?? null, remote[f] ?? null) &&
+    !remoteWins((local.ts || {})[f] || 0, (remote.ts || {})[f] || 0, local[f] ?? null, remote[f] ?? null));
+}
+
+function cloudBehind(state: AppState, now: number): boolean {
+  return Object.keys(state.days || {}).some((k) => dayBehind(state.days[k],
+    isRecentDay(k, now) ? remoteOpenDays[k] : (remoteArchives[quarterKey(k)] || {})[k]));
+}
+
+/* ================= Text written on two devices at once ================= */
+
+// The timestamp of the last cloud note/reflection this device took in, per day.
+// Text changed both here and there since then is joined instead of dropped.
+type Bases = Record<string, number>;
+const BASE_KEY = 'daily-fresh-sync-base-v1';
+const ownText = new Set<string>();
+
+function readBases(): Bases {
+  try { return JSON.parse(localStorage.getItem(BASE_KEY) || 'null') || {}; } catch (e) { return {}; }
+}
+
+function joinConcurrentText(key: string, local: DayShape, remote: DayShape, bases: Bases): boolean {
+  let changed = false;
+  if (!local.fieldTs) local.fieldTs = {};
+  (['note', 'reflection'] as const).forEach((f) => {
+    const id = key + '|' + f;
+    const rts = (remote.fieldTs || {})[f] || 0;
+    const lts = local.fieldTs[f] || 0;
+    const base = bases[id];
+    if (base !== undefined && rts <= base) return;
+    bases[id] = rts;
+    if (base === undefined || lts <= base || lts === rts || ownText.has(id + '|' + rts)) return;
+    const older = lts < rts ? local[f] : remote[f];
+    const newer = lts < rts ? remote[f] : local[f];
+    const joined = Logic.joinText(newer || '', older || '');
+    if (joined === (local[f] || '') && lts > rts) return;
+    local[f] = joined;
+    local.fieldTs[f] = Math.max(lts, rts) + (joined === (remote[f] || '') && rts > lts ? 0 : 1);
+    changed = true;
+  });
+  return changed;
+}
+
 /* ================= Remote apply ================= */
 
-function applyDaysToLocal(state: AppState, days: Record<string, DayShape>): { changed: boolean; normalized: boolean } {
+function applyDaysToLocal(state: AppState, days: Record<string, DayShape>, bases: Bases): { changed: boolean; normalized: boolean } {
   let changed = false;
   let normalized = false;
   Object.keys(days || {}).forEach((k) => {
     let local = state.days[k];
     if (!local) local = state.days[k] = newDay();
+    if (joinConcurrentText(k, local, days[k], bases)) changed = true;
     const r = mergeDay(local, days[k]);
     if (r.changed) { state.days[k] = r.day; changed = true; }
     const dd = dedupeDay(state.days[k].tasks, state.days);
@@ -546,7 +572,7 @@ function applyDaysToLocal(state: AppState, days: Record<string, DayShape>): { ch
       const at = Date.now();
       dd.droppedIds.forEach((id) => {
         if (!state.days[k].tombstones.some((tb: any) => tb && tb.id === id)) {
-          state.days[k].tombstones.push({ id: id, deletedAt: at });
+          state.days[k].tombstones.push(dd.trash[id] ? { id: id, deletedAt: at, t: dd.trash[id] } : { id: id, deletedAt: at });
         }
       });
       changed = true;
@@ -556,45 +582,42 @@ function applyDaysToLocal(state: AppState, days: Record<string, DayShape>): { ch
   return { changed, normalized };
 }
 
-function dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[] } {
+function dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[]; trash: Record<string, TrashedItem> } {
   return Logic.dedupeDay(tasks, days, '');
 }
 
-function applyRemote(confirmedPush = false): void {
-  const state = readLocal();
-  if (!state) return;
+// Merge the last known cloud state into a local state, in place.
+function mergeCloud(state: AppState, open: Record<string, DayShape>, archives: ArchiveMap, meta: RemoteMeta | null, bases: Bases): boolean {
   if (!state.days) state.days = {};
   if (!state.settings) state.settings = { resetHour: 0, theme: 'dark', sound: true, name: '' };
   let changed = false;
-  let normalized = false;
-
-  const openResult = applyDaysToLocal(state, remoteOpenDays);
-  if (openResult.changed) changed = true;
-  if (openResult.normalized) normalized = true;
-  Object.keys(remoteArchives).forEach((q) => {
-    const archiveResult = applyDaysToLocal(state, remoteArchives[q]);
-    if (archiveResult.changed) changed = true;
-    if (archiveResult.normalized) normalized = true;
-  });
-
-  if (remoteMeta) {
-    const m = mergeMeta(state, remoteMeta);
-    if (m.changed) {
-      state.tomorrow = m.tomorrow;
-      changed = true;
-    }
+  // Archives first: a day that is still in the open bundle has its newest version there.
+  Object.keys(archives).forEach((q) => { if (applyDaysToLocal(state, archives[q] || {}, bases).changed) changed = true; });
+  if (applyDaysToLocal(state, open, bases).changed) changed = true;
+  if (meta) {
+    const m = mergeMeta(state, meta);
+    if (m.changed) { state.tomorrow = m.tomorrow; changed = true; }
   }
+  return changed;
+}
 
+function applyRemote(): void {
+  const state = readLocal();
+  if (!state) return;
+  const bases = readBases();
+  const before = JSON.stringify(bases);
+  const changed = mergeCloud(state, remoteOpenDays, remoteArchives, remoteMeta, bases);
   if (changed) {
-    writeLocal(state);
+    if (!writeLocal(state)) { logEvent('apply-error', 'could not store remote changes on this device'); return; }
     logEvent('apply', 'merged remote changes into local');
-    if (onRemoteCb) onRemoteCb();
-    if (!confirmedPush && (!pushInFlight || Date.now() - lastFlushTs > 700)) {
-      markDirty();
-      retryFlush();
-    }
   }
-  if (normalized) {
+  if (JSON.stringify(bases) !== before) try { localStorage.setItem(BASE_KEY, JSON.stringify(bases)); } catch (e) {}
+  if (changed && onRemoteCb) onRemoteCb();
+  // Something here never reached the cloud, or another device overwrote it: send it again.
+  if (!cloudBehind(state, Date.now())) healTries = 0;
+  else if (!dirty && !flushing && healTries < MAX_HEAL_TRIES) {
+    healTries++;
+    logEvent('heal', 'cloud is missing local changes');
     markDirty();
     retryFlush();
   }
@@ -661,7 +684,8 @@ function pushDay(day: DayShape, remote: DayShape | null, now: number): DayShape 
     if (remote && deepEq(day[f] || '', remote[f] || '')) {
       doc.fieldTs[f] = Math.max(doc.fieldTs[f] || 0, (remote.fieldTs && remote.fieldTs[f]) || 0);
     } else {
-      doc.fieldTs[f] = doc.fieldTs[f] || now;
+      // An empty field that was never edited must not outrank text written elsewhere.
+      doc.fieldTs[f] = doc.fieldTs[f] || (day[f] ? now : 0);
     }
   });
   return doc;
@@ -699,7 +723,7 @@ function readLocalMeta(state: AppState, now: number, rm?: RemoteMeta | null): Re
   const localTomorrow = (state.tomorrow || []).map((t) => { return { id: t.id, text: t.text }; });
   const remoteTomorrow = (rm && rm.tomorrow || []).map((t) => { return { id: t.id, text: t.text }; });
   if (rm && deepEq(localTomorrow, remoteTomorrow)) {
-    lm.tomorrow = rm.tomorrow;
+    lm.tomorrow = remoteTomorrow;
     lm.tomorrowTs = rm.tomorrowTs || 0;
   } else {
     lm.tomorrow = localTomorrow;
@@ -708,89 +732,119 @@ function readLocalMeta(state: AppState, now: number, rm?: RemoteMeta | null): Re
   return lm;
 }
 
+// The only path to the cloud: read the current cloud copy, merge it with this
+// device and write the result, all in one server transaction. If another device
+// writes in between, the server refuses and the merge runs again on its version.
 function flush(): Promise<boolean> {
-  if (!isPaired() || !initialized || flushing) return Promise.resolve(false);
-  const revision = localRevision;
-  const epoch = syncEpoch;
-  flushing = true;
-  if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
-  const state = readLocal();
-  if (!state) { flushing = false; return Promise.resolve(false); }
+  if (!isPaired() || !initialized || flushing || !isOnline()) return Promise.resolve(false);
   const st = getSync();
-  if (!st) { flushing = false; return Promise.resolve(false); }
-  const now = Date.now();
-  const batch = db.batch();
-  let ops = 0;
+  if (!st || !readLocal()) return Promise.resolve(false);
+  const epoch = syncEpoch;
+  const attempt = ++flushAttempt;
+  let revision = localRevision;
+  let sent: { open: Record<string, DayShape>; archives: ArchiveMap; meta: RemoteMeta } | null = null;
+  flushing = true;
+  pushAt = lastFlushTs = Date.now();
+  if (pushTimer) { clearTimeout(pushTimer); pushTimer = null; }
+  notifyStatus();
 
-  const openDays = buildPushBundle(state, remoteOpenDays, now);
-  const fg = fingerprint(openDays);
-  const pushedDays = openDays;
-  batch.set(openDoc, { days: openDays });
-  ops++;
-  batch.set(metaRef, readLocalMeta(state, now), { merge: true });
-  ops++;
-  pushInFlight = { fg, at: now, days: pushedDays };
-  lastFlushTs = now;
+  const work = db.runTransaction(async (tx: any) => {
+    const openSnap = await tx.get(openDoc);
+    const metaSnap = await tx.get(metaRef);
+    const cloudOpen: Record<string, DayShape> = (openSnap.exists && openSnap.data().days) || {};
+    const cloudMeta: RemoteMeta | null = metaSnap.exists ? metaSnap.data() as RemoteMeta : null;
+    const now = Date.now();
+    // Days leaving the open bundle move to their archive in this same transaction.
+    const aged = new Set(Object.keys(cloudOpen).filter((k) => !isRecentDay(k, now)).map(quarterKey));
+    const local = readLocal();
+    if (local) Object.keys(local.days || {}).forEach((k) => {
+      if (!isRecentDay(k, now) && dayBehind(local.days[k], (remoteArchives[quarterKey(k)] || {})[k])) aged.add(quarterKey(k));
+    });
+    const cloudArchives: ArchiveMap = {};
+    for (const q of Array.from(aged)) {
+      const snap = await tx.get(archiveRef(st, q));
+      cloudArchives[q] = (snap.exists && snap.data().days) || {};
+    }
 
-  logEvent('flush', 'open bundle with ' + Object.keys(openDays).length + ' days');
-  return batch.commit().then(() => {
-    if (epoch !== syncEpoch) return;
+    // Read this device last, so edits made during the reads are included.
+    const state = readLocal();
+    if (!state) throw new Error('no-local-state');
+    revision = localRevision;
+    mergeCloud(state, cloudOpen, cloudArchives, cloudMeta, readBases());
+    const open = buildPushBundle(state, cloudOpen, now);
+    const meta = readLocalMeta(state, now, cloudMeta);
+    const plan = planSweep(state, cloudArchives, now);
+    const archives: ArchiveMap = {};
+    Object.keys(cloudArchives).forEach((q) => { archives[q] = { ...cloudArchives[q], ...(plan[q] || {}) }; });
+
+    if (!openSnap.exists || fingerprint(open) !== fingerprint(cloudOpen)) tx.set(openDoc, { days: open });
+    if (!cloudMeta || canon({ ...cloudMeta, ...meta }) !== canon(cloudMeta)) tx.set(metaRef, meta, { merge: true });
+    Object.keys(cloudArchives).forEach((q) => { if (plan[q]) tx.set(archiveRef(st, q), { days: plan[q] }, { merge: true }); });
+    Object.keys(open).forEach((k) => (['note', 'reflection'] as const).forEach((f) => {
+      const ts = open[k].fieldTs[f];
+      if (ts && state.days[k] && ts === readLocal()?.days?.[k]?.fieldTs?.[f]) ownText.add(k + '|' + f + '|' + ts);
+    }));
+    sent = { open, archives, meta };
+  });
+  // A suspended phone can leave a request hanging. A late commit is still safe: it is a merge.
+  const timeout = new Promise((_, reject) => { setTimeout(() => reject(new Error('timeout')), PUSH_TIMEOUT_MS); });
+
+  return Promise.race([work, timeout]).then(() => {
+    if (epoch !== syncEpoch || attempt !== flushAttempt || !sent) return false;
     dirty = localRevision !== revision;
-    syncError = null;
-    touch();
-    if (confirmTimer) clearTimeout(confirmTimer);
-    // A server echo may already have confirmed this write. Otherwise verify on
-    // the next turn, after flushing clears, without adding a fixed UI delay.
-    if (pushInFlight) confirmTimer = setTimeout(confirmPush, 0);
-    logEvent('flush-ok', '');
-    notifyStatus();
-  }).catch((e: any) => {
-    const msg = (e && e.message) ? e.message : String(e);
-    if (epoch !== syncEpoch) return;
-    markDirty();
-    syncError = msg;
-    logEvent('flush-error', msg);
-    notifyStatus();
-  }).finally(() => {
-    if (epoch !== syncEpoch) return;
+    flushFailures = 0;
+    pushAt = 0;
     flushing = false;
-    if (dirty && !syncError) retryFlush();
+    remoteOpenDays = sent.open;
+    remoteMeta = sent.meta;
+    remoteArchives = { ...remoteArchives, ...sent.archives };
+    logEvent('flush-ok', Object.keys(sent.open).length + ' days');
+    touch();
+    applyRemote();
+    if (dirty) retryFlush();
+    return true;
+  }).catch((e: any) => {
+    if (epoch !== syncEpoch || attempt !== flushAttempt) return false;
+    const msg = (e && e.message) ? e.message : String(e);
+    flushing = false;
+    pushAt = 0;
+    markDirty();
+    flushFailures++;
+    // Being out of reach is not a failure: the change waits here and goes out on reconnect.
+    const unreachable = !isOnline() || /timeout|offline|unavailable|deadline|network/i.test(((e && e.code) || '') + ' ' + msg);
+    if (!unreachable) syncError = msg;
+    logEvent(unreachable ? 'flush-wait' : 'flush-error', msg);
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = setTimeout(flush, Math.min(30000, 1000 * Math.pow(2, flushFailures)));
+    notifyStatus();
+    return false;
   });
 }
 
-function sweepArchives(): Promise<boolean> {
-  if (!isPaired() || !initialized) return Promise.resolve(false);
-  const state = readLocal();
-  if (!state) return Promise.resolve(false);
-  const st = getSync();
-  if (!st) return Promise.resolve(false);
-  const now = Date.now();
-  const plan = planSweep(state, remoteArchives, now);
-  const quarters = Object.keys(plan);
-  if (!quarters.length) return Promise.resolve(false);
-  const batch = db.batch();
-  let ops = 0;
-  quarters.forEach((q) => {
-    batch.set(db.doc('users/' + st.hash + '/' + ARCHIVE_COL + '/' + q), { days: plan[q] }, { merge: true });
-    ops++;
-  });
-  logEvent('sweep', 'archiving ' + Object.keys(plan).reduce((n, q) => n + Object.keys(plan[q]).length, 0) + ' day(s) into ' + quarters.join(', '));
-  return batch.commit().then(() => {
-    touch();
-    logEvent('sweep-ok', '');
-  }).catch((e: any) => {
-    const msg = (e && e.message) ? e.message : String(e);
-    syncError = msg;
-    logEvent('sweep-error', msg);
-    notifyStatus();
-  });
+function archiveRef(st: SyncState, quarter: string): any {
+  return db.doc('users/' + st.hash + '/' + ARCHIVE_COL + '/' + quarter);
+}
+
+// Ids of tasks whose latest version is not in the cloud yet.
+function unsavedTasks(day: string, tasks: TaskShape[]): string[] {
+  if (!isPaired() || !initialized || !isRecentDay(day, Date.now())) return [];
+  const remote: Record<string, TaskShape> = {};
+  ((remoteOpenDays[day] && remoteOpenDays[day].tasks) || []).forEach((t) => { remote[t.id] = t; });
+  return tasks.filter((t) => taskBehind(t, remote[t.id])).map((t) => t.id);
+}
+
+// The page may be about to close: send now instead of waiting for the typing pause.
+function flushNow(): void {
+  if (dirty) flush();
 }
 
 function onLocalChange(): void {
   if (!isPaired()) return;
   markDirty();
+  healTries = 0;
   if (pushTimer) clearTimeout(pushTimer);
-  pushTimer = setTimeout(flush, 500);
+  // The first change goes out at once; a burst of typing is grouped.
+  pushTimer = setTimeout(flush, Date.now() - lastFlushTs > 2000 ? 50 : 500);
   notifyStatus();
 }
 
@@ -798,56 +852,6 @@ function retryFlush(): void {
   if (!dirty || !isPaired() || !initialized) return;
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = setTimeout(flush, 300);
-}
-
-function markDesync(reason: string): void {
-  syncDesync = true;
-  markDirty();
-  echoMisses = 0;
-  pushInFlight = null;
-  if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
-  logEvent('desync', reason);
-  retryFlush();
-  notifyStatus();
-}
-
-function confirmPush(): void {
-  confirmTimer = null;
-  if (!pushInFlight || !isPaired() || !initialized || flushing || confirmReadInFlight) return;
-  const expectedPush = pushInFlight;
-  const epoch = syncEpoch;
-  confirmReadInFlight = true;
-  lastConfirmAttempt = Date.now();
-  openDoc.get({ source: 'server' }).then((s: any) => {
-    if (pushInFlight !== expectedPush) return;
-    if (s.metadata && (s.metadata.fromCache || s.metadata.hasPendingWrites)) {
-      logEvent('confirm-read', 'cache-served; leaving push unconfirmed');
-      return;
-    }
-    const cur: Record<string, DayShape> = s.exists && s.data() && s.data().days ? s.data().days : {};
-    if (fingerprint(cur) === pushInFlight.fg) {
-      pushInFlight = null;
-      updatePending('open', false);
-      syncDesync = false;
-      echoMisses = 0;
-      logEvent('confirm-read', 'ok');
-      notifyStatus();
-    } else {
-      remoteOpenDays = cur;
-      echoMisses++;
-      logEvent('confirm-read', 'diff (' + echoMisses + ')');
-      applyRemote();
-      if (echoMisses >= 3) {
-        markDesync('server state differs from the pushed state after ' + echoMisses + ' reconciliations');
-      } else {
-        markDirty();
-        retryFlush();
-        notifyStatus();
-      }
-    }
-  }).catch((e: any) => {
-    logEvent('confirm-read', (e && e.message) ? e.message : String(e));
-  }).finally(() => { if (epoch === syncEpoch) confirmReadInFlight = false; });
 }
 
 /* ================= Listeners ================= */
@@ -884,37 +888,12 @@ function startListeners(): void {
   unsubs.push(openDoc.onSnapshot({ includeMetadataChanges: true }, (snap: any) => {
     delete listenerErrors['open'];
     remoteOpenDays = snap.exists && snap.data() && snap.data().days ? snap.data().days as Record<string, DayShape> : {};
-    let confirmedPush = false;
     updatePending('open', !!(snap.metadata && snap.metadata.hasPendingWrites));
     if (!(snap.metadata && snap.metadata.fromCache)) touch();
-    if (pushInFlight && !(snap.metadata && snap.metadata.fromCache) && !(snap.metadata && snap.metadata.hasPendingWrites)) {
-      if (fingerprint(remoteOpenDays) === pushInFlight.fg) {
-        confirmedPush = true;
-        pushInFlight = null;
-        updatePending('open', false);
-        syncDesync = false;
-        echoMisses = 0;
-        if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
-      } else {
-        if (Date.now() - pushInFlight.at > OUT_OF_SYNC_MS) {
-          echoMisses++;
-          logEvent('echo-diff', pushDiff(pushInFlight.days, remoteOpenDays) + ' (' + echoMisses + ')');
-          if (echoMisses >= 3) {
-            markDesync('server echo differs from the pushed state');
-          } else {
-            applyRemote();
-            markDirty();
-            retryFlush();
-            notifyStatus();
-          }
-        }
-      }
-    }
     logEvent('snapshot-open', Object.keys(remoteOpenDays).length + ' days' +
       ((snap.metadata && snap.metadata.hasPendingWrites) ? ' (local)' : '') +
       ((snap.metadata && snap.metadata.fromCache) ? ' (cache)' : ''));
-    // Merging our own acknowledged timestamps must not enqueue another write.
-    applyRemote(confirmedPush);
+    applyRemote();
     notifyStatus();
   }, (err: any) => {
     listenerFailed('open', err);
@@ -958,7 +937,7 @@ function migrateLegacyDays(legacy: Record<string, DayShape>): Promise<void> {
   const plan = planMigration(legacy, now);
   const legacyKeys = Object.keys(legacy);
   const batch = db.batch();
-  batch.set(openDoc, { days: plan.openDays });
+  batch.set(openDoc, { days: plan.openDays }, { merge: true });
   Object.keys(plan.archives).forEach((q) => {
     batch.set(db.doc('users/' + st.hash + '/' + ARCHIVE_COL + '/' + q), { days: plan.archives[q] }, { merge: true });
   });
@@ -1032,6 +1011,7 @@ function pair(code: string): Promise<unknown> {
     setSyncState(st);
     return primeWithMigration().then(() => {
       startListeners();
+      markDirty();
       flush();
       logEvent('pair-ok', 'paired');
       return st;
@@ -1049,9 +1029,11 @@ function start(): Promise<unknown> {
 function unpair(): void {
   syncEpoch++;
   flushing = false;
-  confirmReadInFlight = false;
+  flushFailures = 0;
+  healTries = 0;
+  ownText.clear();
+  try { localStorage.removeItem(BASE_KEY); } catch (e) {}
   if (listenerRetryTimer) { clearTimeout(listenerRetryTimer); listenerRetryTimer = null; }
-  if (confirmTimer) { clearTimeout(confirmTimer); confirmTimer = null; }
   stopListeners();
   if (pushTimer) clearTimeout(pushTimer);
   pushTimer = null;
@@ -1066,8 +1048,7 @@ function unpair(): void {
   updatePending('archive', false);
   updatePending('meta', false);
   Object.keys(listenerErrors).forEach((key) => { delete listenerErrors[key]; });
-  pushInFlight = null;
-  syncDesync = false;
+  pushAt = 0;
   setSyncState(null);
   logEvent('unpair', '');
   notifyStatus();
@@ -1087,6 +1068,7 @@ function runInitChain(): void {
     return primeWithMigration().then(() => {
       initAttempts = 0;
       startListeners();
+      markDirty();
       flush();
     });
   }).catch((e: any) => {
@@ -1095,7 +1077,7 @@ function runInitChain(): void {
     syncError = msg;
     notifyStatus();
     logEvent('init-retry', msg, { attempt: initAttempts });
-    if (initAttempts < 10) setTimeout(runInitChain, 30000);
+    setTimeout(() => { if (!initialized) runInitChain(); }, Math.min(30000, 2000 * Math.pow(2, initAttempts)));
   });
 }
 
@@ -1113,18 +1095,18 @@ function init(opts?: { onRemote?: () => void }): void {
   }
   logEvent(initError ? 'init-error' : 'init', initError ? initError : 'firebase ready');
   if (getSync() && getSync()!.paired && db) runInitChain();
-  window.addEventListener('online', () => { syncState.online = true; logEvent('online', ''); retryFlush(); notifyStatus(); });
+  window.addEventListener('online', () => { syncState.online = true; logEvent('online', ''); flushFailures = 0; if (initialized) retryFlush(); else runInitChain(); notifyStatus(); });
   window.addEventListener('offline', () => { syncState.online = false; logEvent('offline', ''); notifyStatus(); });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) return;
+    if (document.hidden) { flushNow(); return; }
     if (!initialized && getSync() && getSync()!.paired && db) {
       initAttempts = 0;
       runInitChain();
     } else {
       retryFlush();
-      sweepArchives();
     }
   });
+  window.addEventListener('pagehide', flushNow);
   setInterval(() => { retryFlush(); }, 30000);
   setInterval(checkSyncStatus, 2000);
   setInterval(heartbeat, HEARTBEAT_MS);
@@ -1132,8 +1114,6 @@ function init(opts?: { onRemote?: () => void }): void {
 }
 
 function checkSyncStatus(): void {
-  // A slow or unavailable connection is not evidence of divergent data.
-  if (pushInFlight && Date.now() - pushInFlight.at > OUT_OF_SYNC_MS && Date.now() - lastConfirmAttempt >= OUT_OF_SYNC_MS) confirmPush();
   const status = currentStatus().state;
   if (lastNotifiedState !== status) { lastNotifiedState = status; notifyStatus(); }
 }
@@ -1143,7 +1123,7 @@ function checkSyncStatus(): void {
 function currentStatus(): { state: SyncStatusState; lastContact: number; dirty: boolean; error: string | null; online: boolean } {
   const st = getSync();
   const now = Date.now();
-  const online = syncState.online !== false && (typeof navigator === 'undefined' || navigator.onLine !== false);
+  const online = isOnline();
   const error = syncFailure();
   const state = statusState({
     st,
@@ -1153,11 +1133,10 @@ function currentStatus(): { state: SyncStatusState; lastContact: number; dirty: 
     lastContact,
     dirty,
     pending: pendingSyncWrites,
-    pushAt: pushInFlight ? pushInFlight.at : 0,
-    desync: syncDesync,
+    pushAt,
     now
   });
-  return { state, lastContact, dirty: dirty || pendingSyncWrites || !!pushInFlight, error, online };
+  return { state, lastContact, dirty: dirty || pendingSyncWrites || pushAt > 0, error, online };
 }
 
 var root: any = typeof window !== 'undefined' ? window : global;
@@ -1178,7 +1157,7 @@ root.Sync = {
   pair,
   unpair,
   onLocalChange,
-  sweepArchives,
+  unsavedTasks,
   onStatus: (cb: () => void) => { onStatusCb = cb; }
 };
 
@@ -1203,7 +1182,9 @@ if (typeof module !== 'undefined' && module.exports) {
     fingerprint,
     statusState,
     planSweep,
-    planMigration
+    planMigration,
+    dayBehind,
+    joinConcurrentText
   };
 }
 })();

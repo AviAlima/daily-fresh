@@ -272,22 +272,15 @@ check('migrate tombstones the dropped duplicates', () => {
   const tbs = s.days['2026-08-09'].tombstones;
   assert.equal(tbs.length, 1);
   assert.equal(tbs[0].id, 'c2');
-  const s2 = L.migrate({ days: { '2026-08-10': day({ tasks: [T('a', 'Renew license'), T('b', 'Renew license')] }) } });
-  assert.equal(s2.days['2026-08-10'].tombstones.length, 1);
-  assert.equal(s2.days['2026-08-10'].tombstones[0].id, 'b');
 });
-check('dedupeDay reports dropped ids for root and text dupes', () => {
+check('dedupeDay reports dropped ids and keeps tasks that only share their text', () => {
   const days: any = { '2026-08-08': day({ tasks: [T('orig', 'the task')] }) };
   const mk = (id: string) => ({ ...T(id, 'the task'), carriedFrom: { day: '2026-08-08', id: 'orig' } });
   const r1 = L.dedupeDay([mk('c1'), mk('c2')], days, '2026-08-09');
   assert.deepEqual(r1.droppedIds, ['c2']);
   const r2 = L.dedupeDay([T('x', 'Same text'), T('y', 'same text')], {}, '2026-08-09');
-  assert.deepEqual(r2.droppedIds, ['y']);
-});
-check('migrate strips same-text duplicates across carried null', () => {
-  const s = L.migrate({ days: { '2026-08-10': day({ tasks: [T('a', 'Renew license'), T('b', 'Renew license')] }) } });
-  assert.equal(s.days['2026-08-10'].tasks.length, 1);
-  assert.equal(s.days['2026-08-10'].tasks[0].id, 'a');
+  assert.deepEqual(r2.droppedIds, []);
+  assert.equal(r2.tasks.length, 2);
 });
 check('migrate keeps completed same-text tasks', () => {
   const s = L.migrate({ days: { '2026-08-10': day({ tasks: [{ ...T('a', 'done twice'), done: true }, T('b', 'done twice')] }) } });
@@ -327,6 +320,43 @@ check('timerStroke sweeps from full to empty', () => {
   assert.ok(Math.abs(L.timerStroke(750, 1500) - 194.78) < 0.01);
 });
 
+console.log('nothing is lost');
+check('dedupeDay keeps the same copy whatever the order, and moves different text to the trash', () => {
+  const mk = (id: string, text: string) => ({ ...T(id, text), carriedFrom: { day: '2026-08-08', id: 'orig' } });
+  const one = L.dedupeDay([mk('b', 'Second'), mk('a', 'First')], {}, '2026-08-09');
+  const two = L.dedupeDay([mk('a', 'First'), mk('b', 'Second')], {}, '2026-08-09');
+  assert.deepEqual([one, two].map((r: any) => r.tasks.map((t: TaskShape) => t.id)), [['a'], ['a']]);
+  assert.equal(one.trash.b.text, 'Second');
+});
+check('opening an empty day stamps nothing, writing and clearing a note do', () => {
+  const s: any = { settings: {}, days: { d: day({}) } };
+  L.stampLocalChanges(s, { settings: {}, days: {} }, 1000);
+  assert.deepEqual(s.days.d.fieldTs, {}); assert.equal(s.days.d.orderTs, 0);
+  const before = JSON.parse(JSON.stringify(s)); s.days.d.note = 'x'; L.stampLocalChanges(s, before, 2000); assert.equal(s.days.d.fieldTs.note, 2000);
+  const after = JSON.parse(JSON.stringify(s)); s.days.d.note = ''; L.stampLocalChanges(s, after, 3000); assert.equal(s.days.d.fieldTs.note, 3000);
+});
+check('a deleted day can be restored in full, for 30 days', () => {
+  const days: any = { '2026-08-09': day({ tasks: [T('a', 'A'), { ...T('b', 'B'), done: true }], note: 'N', reflection: 'R' }) };
+  L.clearDay(days['2026-08-09'], 1000);
+  const list = L.trashList(days, 2000);
+  assert.deepEqual(list.map((e: any) => e.item.text).sort(), ['A', 'B', 'N', 'R']);
+  assert.equal(L.trashList(days, 1000 + L.TRASH_MS).length, 0);
+  days['2026-08-09'].note = 'newer';
+  list.forEach((e: any) => assert.ok(L.restoreTrash(days, e.day, e.id, 3000)));
+  const d = days['2026-08-09'];
+  assert.deepEqual(d.tasks.map((t: TaskShape) => [t.text, t.done]).sort(), [['A', false], ['B', true]]);
+  assert.equal(d.note, 'newer\n\nN'); assert.equal(d.reflection, 'R'); assert.equal(L.trashList(days, 4000).length, 0);
+});
+check('an earlier copy brings back only what is missing', () => {
+  const old: any = { d1: day({ tasks: [T('gone', 'gone'), T('edited', 'old text'), T('moved', 'moved')], note: 'lost note' }), d2: day({ tasks: [T('x', 'x')], note: 'old' }) };
+  const now: any = { d1: day({ tasks: [T('edited', 'new text')], tombstones: [{ id: 'gone', deletedAt: 5000 }] }), d2: day({ tasks: [T('x', 'x')], note: 'current' }),
+    d3: day({ tasks: [{ ...T('copy', 'moved'), carriedFrom: { day: 'd1', id: 'moved' } }] }) };
+  assert.equal(L.recoverMissing(now, old, 4000), 2);
+  assert.deepEqual(now.d1.tasks.map((t: TaskShape) => t.text), ['new text', 'gone']);
+  assert.ok(now.d1.tasks[1].ts.text > 5000); assert.equal(now.d1.note, 'lost note'); assert.equal(now.d2.note, 'current');
+  assert.equal(L.recoverMissing(now, old, 4000), 0);
+});
+
 console.log('dedupeDay');
 check('dedupeDay drops second copy carried from same origin (even different text)', () => {
   const mk = (id: string, text: string) => ({ ...T(id, text), carriedFrom: { day: '2026-08-07', id: 'o' } });
@@ -334,12 +364,6 @@ check('dedupeDay drops second copy carried from same origin (even different text
   const res = L.dedupeDay([mk('a', 'First'), mk('b', 'Second')], days, '2026-08-10');
   assert.equal(res.tasks.length, 1);
   assert.equal(res.tasks[0].id, 'a');
-  assert.ok(res.dropped);
-});
-check('dedupeDay drops duplicate text with null carriedFrom', () => {
-  const days = { '2026-08-10': day({}) };
-  const res = L.dedupeDay([T('a', 'Same text'), T('b', ' same text ')], days, '2026-08-10');
-  assert.equal(res.tasks.length, 1);
   assert.ok(res.dropped);
 });
 
