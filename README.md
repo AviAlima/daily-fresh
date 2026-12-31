@@ -11,7 +11,7 @@ A calm, Microsoft To Do-inspired daily task app. Every day starts with a fresh, 
 - **Plan ahead** — while adding, choose Tomorrow or any later day. Planned tasks wait under *Coming up*.
 - **Repeating tasks** — add one as *Every day*, or open a task and pick its weekdays.
 - **Search** — find any task or note, from any day, in History.
-- **A living garden** — every task is a sprout that blooms when you finish it, under a sky that follows the time of day.
+- **A living garden** — every task is a sprout that blooms when you finish it, under a sky that follows the time of day. The sun has a face and a mood, each task wears the colour of its flower, a finished task throws petals, and a finger along the garden plays it like an instrument (sounds on).
 - **Swipe** — on a phone, swipe a task right to finish it or left to move it to tomorrow. Every action offers Undo.
 
 ## Stack

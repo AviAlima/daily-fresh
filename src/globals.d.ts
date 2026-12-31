@@ -99,11 +99,14 @@ interface Window {
     }): Promise<void>;
   };
   Scene: {
-    init(host: HTMLElement): void;
+    init(host: HTMLElement, play?: (kind: 'plant' | 'orb', position: number) => void): void;
     update(tasks: { id: string; text: string; done: boolean }[]): void;
     setTime(now: Date): void;
     mini(seed: string, ratio: number): string;
     flower(seed: string): string;
+    tone(id: string): number;
+    paintEdge(): void;
+    celebrate(id: string, x: number, y: number, dayDone: boolean): void;
   };
   Sync: SyncApi;
   Logic: LogicApi;

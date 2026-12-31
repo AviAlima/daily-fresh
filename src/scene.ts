@@ -69,7 +69,7 @@
 
   function flower(seed: string): string {
     const h = hash(seed);
-    return '<g class="tone-' + (1 + (h >>> 4) % 4) + '">' + species[h % species.length]() + '</g>';
+    return '<g class="tone-' + tone(seed) + '">' + species[h % species.length]() + '</g>';
   }
 
   const sprout = () => stem('M0 0C-1 -5 1 -9 0 -13') + leaf(-12, 1, .62) + leaf(-12, -1, .62);
@@ -129,6 +129,7 @@
     set('land-mid', hill(t => height - 56 - 20 * Math.sin(t * 5.4 + 4.4) - 6 * Math.sin(t * 13)));
     set('land-near', hill(t => ridge(t * width)));
     place();
+    trackEdge();
   }
 
   function place(): void {
@@ -153,6 +154,9 @@
     restTimer = setTimeout(() => host!.classList.add('resting'), 12000);
   }
 
+  /** Every task has one colour: the petals of its flower. */
+  const tone = (id: string) => 1 + (hash(id) >>> 4) % 4;
+
   let lastItems = '';
   function update(tasks: Item[]): void {
     if (!host) return;
@@ -162,6 +166,7 @@
     wake();
     // Task ids start with their creation time, so sorting keeps every plant in its spot.
     items = tasks.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, MAX_PLANTS);
+    const first = plants.size === 0;
     const keep = new Set(items.map(t => t.id));
     plants.forEach((el, id) => { if (!keep.has(id)) { el.remove(); plants.delete(id); } });
     items.forEach(item => {
@@ -172,11 +177,18 @@
         el.innerHTML = '<g class="sway" style="animation-delay:-' + (hash(item.id) % 50) / 10 + 's"><g class="sprout">' + sprout() +
           '</g><g class="flower">' + flower(item.id) + '</g></g><rect class="hit" x="-20" y="-78" width="40" height="80"/>';
         garden.appendChild(el);
+        // A new task pops out of the ground.
+        if (!first && moving()) el.firstElementChild!.animate(
+          [{ transform: 'scale(0)' }, { transform: 'scale(1.25, 1.5)', offset: .5 }, { transform: 'scale(1.1, .85)', offset: .75 }, { transform: 'scale(1)' }],
+          { duration: 620, easing: 'ease-out' });
         plants.set(item.id, el);
       }
       el.setAttribute('class', 'plant' + (item.done ? ' bloom' : ''));
     });
-    host.classList.toggle('complete', tasks.length > 0 && tasks.every(t => t.done));
+    const done = tasks.filter(t => t.done).length;
+    host.classList.toggle('complete', done > 0 && done === tasks.length);
+    // The sun's mood follows the day: content, happy, delighted.
+    host.dataset.mood = !done ? '0' : done === tasks.length ? '2' : '1';
     place();
   }
 
@@ -193,8 +205,184 @@
     labelTimer = setTimeout(() => label.classList.remove('show'), 2200);
   }
 
-  function init(el: HTMLElement): void {
+  /* ---------- Play ---------- */
+
+  const moving = () => document.documentElement.dataset.motion !== 'off';
+  let onPlay: (kind: 'plant' | 'orb', position: number) => void = () => {};
+
+  // The garden is an instrument: running a finger along it plucks every plant it passes.
+  let plucked: Element | null = null;
+  function strum(e: PointerEvent): void {
+    if (e.type === 'pointermove' && !e.buttons) return;
+    const plant = document.elementFromPoint(e.clientX, e.clientY)?.closest<SVGGElement>('.plant') || null;
+    if (plant === plucked) return;
+    plucked = plant;
+    if (!plant) return;
+    wake();
+    onPlay('plant', Math.min(1, Math.max(0, e.clientX / Math.max(width, 1))));
+    if (moving()) plant.firstElementChild!.animate(
+      [0, 17, -13, 8, -4, 0].map(a => ({ transform: 'rotate(' + a + 'deg)' })), { duration: 800, easing: 'ease-out' });
+  }
+
+  let pokeTimer = 0;
+  function poke(orb: HTMLElement): void {
+    wake();
+    onPlay('orb', 0);
+    orb.classList.add('poked');
+    clearTimeout(pokeTimer);
+    pokeTimer = setTimeout(() => orb.classList.remove('poked'), 1600);
+    if (moving()) orb.firstElementChild!.animate(
+      [{ transform: 'none' }, { transform: 'scale(1.22, .8)' }, { transform: 'scale(.88, 1.16) rotate(-8deg)' }, { transform: 'scale(1.08, .94) rotate(6deg)' }, { transform: 'none' }],
+      { duration: 700, easing: 'ease-out' });
+  }
+
+  function look(orb: HTMLElement, e: PointerEvent): void {
+    if (!host!.classList.contains('awake')) return;
+    const box = orb.getBoundingClientRect();
+    if (!box.width) return;
+    const dx = e.clientX - box.left - box.width / 2;
+    const dy = e.clientY - box.top - box.height / 2;
+    const far = Math.max(1, Math.hypot(dx, dy));
+    const reach = Math.min(1, far / 60) * 4.5;
+    orb.style.setProperty('--look-x', (dx / far * reach).toFixed(1) + 'px');
+    orb.style.setProperty('--look-y', (dy / far * reach).toFixed(1) + 'px');
+  }
+
+  type Bit = { x: number; y: number; vx: number; vy: number; spin: number; turn: number; size: number; color: string; age: number; life: number };
+  let canvas: HTMLCanvasElement | null = null;
+  let bits: Bit[] = [];
+  let lastFrame = 0;
+
+  /** Throws petals from a point on the screen. aim: degrees, -90 is up; spread: how wide the throw is. */
+  function burst(x: number, y: number, count: number, power: number, aim = -90, spread = 360): void {
+    if (!moving()) return;
+    const style = getComputedStyle(document.documentElement);
+    const colors = ['--p1', '--p2', '--p3', '--p4', '--accent'].map(name => style.getPropertyValue(name).trim());
+    for (let i = 0; i < count && bits.length < 260; i++) {
+      const angle = (aim + (Math.random() - .5) * spread) * Math.PI / 180;
+      const speed = power * (.35 + Math.random() * .65);
+      bits.push({
+        x, y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed - power * .25,
+        spin: Math.random() * 6.3, turn: (Math.random() - .5) * 12, size: 5 + Math.random() * 6,
+        color: colors[i % colors.length], age: 0, life: 1 + Math.random() * .9
+      });
+    }
+    if (canvas) return;
+    canvas = document.createElement('canvas');
+    canvas.className = 'petal-canvas';
+    canvas.setAttribute('aria-hidden', 'true');
+    const ratio = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = window.innerWidth * ratio;
+    canvas.height = window.innerHeight * ratio;
+    document.body.appendChild(canvas);
+    canvas.getContext('2d')!.scale(ratio, ratio);
+    lastFrame = performance.now();
+    requestAnimationFrame(drawBits);
+  }
+
+  function drawBits(now: number): void {
+    if (!canvas) return;
+    const step = Math.min(.04, (now - lastFrame) / 1000);
+    lastFrame = now;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+    bits = bits.filter(bit => (bit.age += step) < bit.life && bit.y < window.innerHeight + 30);
+    if (!bits.length || !moving()) {
+      bits = [];
+      canvas.remove();
+      canvas = null;
+      return;
+    }
+    const drag = Math.pow(.18, step);
+    bits.forEach(bit => {
+      bit.vx *= drag;
+      bit.vy = bit.vy * drag + 620 * step;
+      bit.x += bit.vx * step;
+      bit.y += bit.vy * step;
+      bit.spin += bit.turn * step;
+      ctx.save();
+      ctx.translate(bit.x, bit.y);
+      ctx.rotate(bit.spin);
+      // Turning over in the air: the petal narrows and widens again.
+      ctx.scale(.45 + .55 * Math.abs(Math.cos(bit.spin * 1.7)), 1);
+      ctx.globalAlpha = Math.min(1, (bit.life - bit.age) * 3);
+      ctx.fillStyle = bit.color;
+      ctx.beginPath();
+      ctx.moveTo(0, -bit.size);
+      ctx.quadraticCurveTo(bit.size, -bit.size * .2, 0, bit.size);
+      ctx.quadraticCurveTo(-bit.size, -bit.size * .2, 0, -bit.size);
+      ctx.fill();
+      ctx.restore();
+    });
+    requestAnimationFrame(drawBits);
+  }
+
+  /** A finished task: petals burst from its check, and a seed flies to its plant, which opens as it lands. */
+  function celebrate(id: string, x: number, y: number, dayDone: boolean): void {
+    if (!host || !moving()) return;
+    burst(x, y, 20, 420);
+    const plant = plants.get(id);
+    const box = plant && host.classList.contains('awake') ? plant.getBoundingClientRect() : null;
+    if (box && box.width && box.bottom > 30) {
+      const seed = document.createElement('i');
+      seed.className = 'flying-seed tone-' + tone(id);
+      seed.style.left = x + 'px';
+      seed.style.top = y + 'px';
+      document.body.appendChild(seed);
+      const dx = box.left + box.width / 2 - x;
+      const dy = box.bottom - 40 - y;
+      const flight = seed.animate([
+        { transform: 'translate(0, 0) scale(.5)', easing: 'cubic-bezier(.2,.7,.4,1)' },
+        { transform: 'translate(' + dx * .55 + 'px, ' + (Math.min(dy, 0) - 46) + 'px) scale(1.5) rotate(260deg)', offset: .6, easing: 'cubic-bezier(.6,0,.9,.6)' },
+        { transform: 'translate(' + dx + 'px, ' + dy + 'px) scale(.7) rotate(420deg)' }
+      ], { duration: 560 });
+      flight.onfinish = () => { seed.remove(); burst(x + dx, y + dy, 10, 240); };
+      flight.oncancel = () => seed.remove();
+    }
+    if (!dayDone) return;
+    const w = window.innerWidth, h = window.innerHeight;
+    [500, 850, 1200].forEach((delay, i) => setTimeout(() => {
+      burst(-6, h * (.62 - i * .1), 34, 1150, -58, 46);
+      burst(w + 6, h * (.62 - i * .1), 34, 1150, -122, 46);
+    }, delay));
+  }
+
+  // The strip behind the clock repeats the exact piece of sky it covers, so text never shows through it.
+  // The browser's own bar matches it. It only understands plain rgb, while the sky is a mixed colour.
+  function paintEdge(): void {
+    const meta = document.querySelector('meta[name="theme-color"]');
+    const edge = document.getElementById('edge');
+    const ctx = document.createElement('canvas').getContext('2d');
+    if (!meta || !edge || !ctx) return;
+    ctx.fillStyle = getComputedStyle(edge).backgroundColor;
+    ctx.fillRect(0, 0, 1, 1);
+    const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+    meta.setAttribute('content', 'rgb(' + r + ', ' + g + ', ' + b + ')');
+  }
+
+  function trackEdge(): void {
+    const y = Math.max(0, window.scrollY);
+    const past = y > height - 80;
+    const root = document.documentElement;
+    if (past !== root.classList.contains('past-sky')) { root.classList.toggle('past-sky', past); paintEdge(); }
+    if (!past) document.getElementById('edge')?.style.setProperty('--scrolled', -y + 'px');
+  }
+
+  const face = '<svg class="face" viewBox="-60 -60 120 120">' +
+    '<g class="rays">' + around(12, a => '<path d="M-6.5 -41Q0 -58 6.5 -41Z" transform="rotate(' + a + ')"/>') + '</g>' +
+    '<circle class="disc" r="36"/><g class="craters"><circle cx="-19" cy="-20" r="6"/><circle cx="22" cy="-14" r="4"/><circle cx="14" cy="25" r="5"/></g>' +
+    '<g class="features"><circle class="cheek" cx="-21" cy="8" r="6"/><circle class="cheek" cx="21" cy="8" r="6"/>' +
+    '<g class="eyes"><ellipse cx="-12" cy="-4" rx="4" ry="5.4"/><ellipse cx="12" cy="-4" rx="4" ry="5.4"/><circle class="glint" cx="-10.6" cy="-6.2" r="1.5"/><circle class="glint" cx="13.4" cy="-6.2" r="1.5"/></g>' +
+    '<path class="lids" d="M-18 -4Q-12 2 -6 -4M6 -4Q12 2 18 -4"/>' +
+    '<path class="mouth m0" d="M-7 9Q0 15 7 9"/><path class="mouth m1" d="M-11 8Q0 21 11 8"/>' +
+    '<g class="mouth-open"><path d="M-13 7Q0 10 13 7Q11 25 0 25Q-11 25 -13 7Z"/><path class="tongue" d="M-7 21Q0 14 7 21Q4 25 0 25Q-4 25 -7 21Z"/></g></g></svg>' +
+    '<span class="zzz"><b>z</b><b>z</b><b>z</b></span>';
+  const butterfly = (n: number) => '<i class="butterfly b' + n + '"><svg viewBox="-16 -14 32 28"><g class="wing"><path d="M0 0C-4 -13 -16 -13 -14 -4C-13 1 -6 2 0 0C-8 2 -12 11 -6 11C-2 11 0 5 0 0Z"/></g>' +
+    '<g class="wing right"><path d="M0 0C4 -13 16 -13 14 -4C13 1 6 2 0 0C8 2 12 11 6 11C2 11 0 5 0 0Z"/></g><path class="body" d="M0 -6V7"/></svg></i>';
+
+  function init(el: HTMLElement, play?: typeof onPlay): void {
     host = el;
+    if (play) onPlay = play;
     const star = (i: number) => {
       const h = hash('star' + i);
       return '<i class="star" style="left:' + (h % 1000) / 10 + '%;top:' + (h >>> 10) % 62 + '%;--d:' + (h >>> 5) % 50 / 10 + 's;--s:' + (1 + (h >>> 16) % 3) + 'px"></i>';
@@ -205,12 +393,19 @@
     }).join('');
     const cloud = '<svg viewBox="0 0 120 40"><path d="M14 38a13 13 0 0 1 3-25 20 20 0 0 1 36-5 15 15 0 0 1 25 6 12 12 0 0 1 21 5 10 10 0 0 1 5 19z"/></svg>';
     host.innerHTML = '<div class="stars">' + Array.from({ length: 34 }, (_, i) => star(i)).join('') + '</div>' +
-      '<div class="orb"><i></i></div><div class="cloud c1">' + cloud + '</div><div class="cloud c2">' + cloud + '</div>' +
+      '<div class="orb"><div class="orb-body">' + face + '</div></div><div class="cloud c1">' + cloud + '</div><div class="cloud c2">' + cloud + '</div>' +
       '<svg class="land" preserveAspectRatio="none"><path class="land-far"/><path class="land-mid"/><g class="garden"></g><path class="land-near"/></svg>' +
-      '<div class="fireflies">' + drift('firefly', 7) + '</div><div class="petals">' + drift('drift-petal', 14) + '</div><span class="plant-label" dir="auto"></span>';
+      butterfly(1) + butterfly(2) + '<div class="fireflies">' + drift('firefly', 7) + '</div><div class="petals">' + drift('drift-petal', 14) + '</div><span class="plant-label" dir="auto"></span>';
     svg = host.querySelector('.land') as SVGSVGElement;
     garden = host.querySelector('.garden') as SVGGElement;
     label = host.querySelector('.plant-label') as HTMLElement;
+    const orb = host.querySelector('.orb') as HTMLElement;
+    orb.addEventListener('click', () => poke(orb));
+    window.addEventListener('pointerdown', e => look(orb, e), { passive: true });
+    window.addEventListener('pointermove', e => { if (e.pointerType === 'mouse') look(orb, e); }, { passive: true });
+    host.addEventListener('pointerdown', e => { plucked = null; strum(e); });
+    host.addEventListener('pointermove', strum);
+    window.addEventListener('scroll', trackEdge, { passive: true });
     garden.addEventListener('click', e => {
       const plant = (e.target as Element).closest<SVGGElement>('.plant');
       if (plant) showLabel(plant);
@@ -228,5 +423,5 @@
     setTime(new Date());
   }
 
-  window.Scene = { init, update, setTime, mini, flower };
+  window.Scene = { init, update, setTime, mini, flower, tone, celebrate, paintEdge };
 })();

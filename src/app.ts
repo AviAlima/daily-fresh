@@ -287,6 +287,8 @@
       if (daily) setRepeat(t.id, line, [0, 1, 2, 3, 4, 5, 6], shiftKey(activeDay, 1));
     });
     if (daily) setAddTarget('');
+    plantChime();
+    haptic(6);
     save();
     render();
     var place = daily ? '. It comes back every day' : target === activeDay ? '' : ' to ' + dayLabel(target);
@@ -307,6 +309,17 @@
     save();
     render();
     toast(ruleOf(id) ? 'Deleted for this day only' : 'Task deleted', { label: 'Undo', fn: doUndo });
+  }
+
+  // Finishing several tasks close together is a run, and the message says so.
+  var runLength = 0;
+  var runAt = 0;
+  function praise() {
+    runLength = Date.now() - runAt < 90000 ? runLength + 1 : 1;
+    runAt = Date.now();
+    if (runLength > 1) return runLength + ' in a row' + (runLength > 3 ? '. Unstoppable!' : '!');
+    var words = ['Done!', 'Nice one!', 'Another flower!', 'Off your plate!'];
+    return words[today().tasks.filter(function (t) { return t.done; }).length % words.length];
   }
 
   function toggleTask(id: string) {
@@ -334,7 +347,12 @@
       if (task.carriedFrom) closeOrigin(task.carriedFrom);
       if (day.focus === id) day.focus = null;
       completeChime();
-      toast(allDone() ? 'Everything is in bloom' : 'Completed', { label: 'Undo', fn: doUndo });
+      haptic(14);
+      if (completionRow) {
+        var from = (completionRow.querySelector('.check') || completionRow).getBoundingClientRect();
+        window.Scene.celebrate(id, from.left + from.width / 2, from.top + from.height / 2, allDone());
+      }
+      toast(allDone() ? 'Everything is in bloom' : praise(), { label: 'Undo', fn: doUndo });
       setTimeout(function () {
         if (celebratingTasks[celebrationKey] !== celebrationToken) return;
         // Move straight to Completed: the task is in one of the lists at every moment.
@@ -639,6 +657,16 @@
   function haptic(ms: number) {
     if (!motionEnabled()) return;
     if (navigator.vibrate) { navigator.vibrate(ms); return; }
+    // Recent iPhones tap back when a switch flips, so flip one that is never on screen.
+    if ('switch' in HTMLInputElement.prototype) {
+      var label = document.createElement('label');
+      label.innerHTML = '<input type="checkbox" switch>';
+      label.addEventListener('click', function (e) { e.stopPropagation(); });
+      document.head.appendChild(label);
+      label.click();
+      label.remove();
+      return;
+    }
     if (!soundOn()) return;
     try {
       var ctx = ensureAudio();
@@ -669,6 +697,23 @@
     if (allDone()) [1, 1.25, 1.5, 2].forEach(function (ratio, i) { tone(523.25 * ratio, 0.3 + i * 0.11, 0.9, 0.07); });
   }
 
+  function plantChime() {
+    if (!soundOn()) return;
+    tone(392, 0, 0.12, 0.08, 'triangle');
+    tone(587.33, 0.06, 0.18, 0.07, 'triangle');
+  }
+
+  // Plants play a pentatonic scale from left to right, so any strum sounds right.
+  function playScene(kind: 'plant' | 'orb', position: number) {
+    haptic(6);
+    if (!soundOn()) return;
+    if (kind === 'orb') { [784, 988, 880, 1175].forEach(function (f, i) { tone(f, i * 0.07, 0.16, 0.06, 'triangle'); }); return; }
+    var scale = [392, 440, 523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51];
+    var note = scale[Math.min(scale.length - 1, Math.floor(position * scale.length))];
+    tone(note, 0, 0.7, 0.09, 'triangle');
+    tone(note * 2, 0, 0.35, 0.03);
+  }
+
   function focusChime() {
     if (!soundOn()) return;
     tone(660, 0, 0.2, 0.14);
@@ -685,8 +730,7 @@
       resolved = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     }
     document.documentElement.setAttribute('data-theme', resolved);
-    var meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.setAttribute('content', getComputedStyle($('scene')).backgroundColor);
+    window.Scene.paintEdge();
   }
 
   if (window.matchMedia) {
@@ -730,15 +774,12 @@
     var actions = isToday
       ? '<div class="task-actions"><button class="icon-btn" data-edit="' + t.id + '" title="Edit" aria-label="' + escapeHtml('Edit: ' + t.text) + '">' + pencilIcon() + '</button></div>'
       : '';
-    var petals = '';
-    for (var i = 0; i < 8; i++) petals += '<i style="--a:' + i * 45 + 'deg"></i>';
     return (
-      '<li class="task' + (t.done ? ' done' : '') + (celebrating ? ' completing' : '') + '" data-id="' + t.id + '" dir="' + direction + '">' +
+      '<li class="task tone-' + window.Scene.tone(t.id) + (t.done ? ' done' : '') + (celebrating ? ' completing' : '') + '" data-id="' + t.id + '" dir="' + direction + '">' +
       '<div class="swipe-cue" dir="ltr" aria-hidden="true"><span>Done</span><span>Tomorrow</span></div>' +
       '<div class="task-body">' +
       '<button class="check" data-check="' + t.id + '" aria-pressed="' + t.done + '" aria-label="' + escapeHtml((t.done ? 'Mark incomplete: ' : 'Complete: ') + t.text) + '">' + checkSvg() +
-      '<span class="save-mark" aria-hidden="true">' + checkSvg() + '</span>' +
-      '<span class="burst" aria-hidden="true">' + petals + '</span></button>' +
+      '<span class="save-mark" aria-hidden="true">' + checkSvg() + '</span></button>' +
       '<span class="task-text" dir="' + direction + '"><span>' + escapeHtml(t.estimate ? Logic.withoutEstimate(t.text) : t.text) + '</span></span>' +
       (ruleOf(t.id) ? '<span class="repeat-mark" title="' + repeatLabel(ruleOf(t.id)!.days) + '" aria-label="' + repeatLabel(ruleOf(t.id)!.days) + '">' + repeatIcon() + '</span>' : '') +
       estChip +
@@ -891,9 +932,9 @@
       if (!isNew && Math.abs(delta) <= 1) return;
       row.getAnimations().forEach(animation => animation.cancel());
       row.animate(isNew
-        ? [{ opacity: 0, transform: 'translateY(7px)' }, { opacity: 1, transform: 'translateY(0)' }]
+        ? [{ opacity: 0, transform: 'translateY(-14px) scale(.86)' }, { opacity: 1, transform: 'translateY(0)' }]
         : [{ transform: 'translateY(' + delta + 'px)' }, { transform: 'translateY(0)' }],
-        { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)' });
+        { duration: 320, easing: 'cubic-bezier(.3,1.35,.5,1)' });
     });
     list.dataset.day = activeDay;
   }
@@ -933,6 +974,7 @@
         ? (tasks.length === 1 ? 'Your one task is done.' : 'All ' + tasks.length + ' tasks done.')
         : open.length + ' to go' + (tasks.length > open.length ? ', ' + (tasks.length - open.length) + ' done' : '') + (planned ? '. About ' + fmtEstimate(planned).slice(1) + ' left.' : '.');
     window.Scene.update(tasks);
+    renderProgress(tasks);
     renderSaveMarks();
     if (completed) renderDayComplete(tasks);
     $('swipeHint').classList.toggle('hidden', !open.length || !isTouchScreen() || swipeLearned);
@@ -955,6 +997,25 @@
       row.classList.toggle('saved', !isWaiting);
       if (!isWaiting) setTimeout(function () { row.classList.remove('saved'); }, 1800);
     });
+  }
+
+  function renderProgress(tasks: TaskShape[]) {
+    var row = $('progressRow');
+    var ratio = tasks.length ? tasks.filter(function (t) { return t.done; }).length / tasks.length : 0;
+    row.classList.toggle('no-tasks', !tasks.length);
+    var value = ratio.toFixed(3);
+    if (row.style.getPropertyValue('--done') !== value) {
+      row.style.setProperty('--done', value);
+      // The ladybug scurries to its new place.
+      if (motionEnabled()) $('ladybug').animate(
+        [0, -9, 7, -7, 5, 0].map(function (a) { return { rotate: a + 'deg' }; }), { duration: 800 });
+    }
+    var run = streak();
+    var chip = $('streakChip');
+    chip.classList.toggle('hidden', run < 2);
+    $('streakCount').textContent = String(run);
+    chip.title = run + ' full days in a row';
+    chip.setAttribute('aria-label', chip.title);
   }
 
   function renderDayComplete(tasks: TaskShape[]) {
@@ -1388,7 +1449,20 @@
 
   /* ================= View switching ================= */
 
+  var viewOrder = ['today', 'history', 'settings'];
+  var enterTimer: number | null = null;
+
   function switchView(view: string) {
+    var forward = viewOrder.indexOf(view) - viewOrder.indexOf(currentView);
+    if (forward) {
+      // The new page slides in from the side its button is on.
+      var page = $(view + 'View');
+      document.querySelectorAll('.view.enter').forEach(function (v) { v.classList.remove('enter'); });
+      page.style.setProperty('--from', (forward > 0 ? 36 : -36) + 'px');
+      page.classList.add('enter');
+      clearTimeout(enterTimer ?? undefined);
+      enterTimer = setTimeout(function () { page.classList.remove('enter'); }, 700);
+    }
     currentView = view;
     document.documentElement.dataset.view = view;
     document.querySelectorAll('.view').forEach(function (v) { v.classList.add('hidden'); });
@@ -1487,7 +1561,7 @@
   function suppressGhostClick() {
     var done = false;
     function kill(e: MouseEvent) {
-      if (done) return;
+      if (done || !e.isTrusted) return;
       done = true;
       e.preventDefault();
       e.stopPropagation();
@@ -1827,7 +1901,7 @@
 
   /* ================= Appearance ================= */
 
-  window.Scene.init($('scene'));
+  window.Scene.init($('scene'), playScene);
 
   function applyAppearance() {
     document.documentElement.dataset.ui = 'zen';
