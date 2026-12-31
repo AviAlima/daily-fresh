@@ -73,6 +73,10 @@ interface LogicApi {
   rootOf(t: TaskShape, days: Record<string, DayShape>, dayKey: string): string;
   tombCf(days: Record<string, DayShape>, day: string, id: string): CarriedFrom | null;
   dedupeDay(tasks: TaskShape[], days: Record<string, DayShape>, fallbackKey?: string): { tasks: TaskShape[]; dropped: boolean; droppedIds: string[]; trash: Record<string, TrashedItem> };
+  withoutEstimate(text: string): string;
+  repeatId(taskId: string): string;
+  repeatsOn(rule: RepeatRule | undefined, key: string): boolean;
+  plantRepeats(days: Record<string, DayShape>, repeats: Record<string, RepeatRule> | undefined, key: string): number;
   TRASH_MS: number;
   trashed(t: TaskShape): TrashedItem;
   trashList(days: Record<string, DayShape>, now: number): { day: string; id: string; deletedAt: number; item: TrashedItem }[];

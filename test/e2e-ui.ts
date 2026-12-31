@@ -43,6 +43,7 @@ async function cleanSeed(page: any) {
   await addTask(page, 'Task A');
   await addTask(page, 'Task B');
   await addTask(page, 'Task C');
+  await sleep(300);
   const boxes = await page.$$eval('#taskList .task', (els: any[]) => els.map((e: any) => {
     const r = e.getBoundingClientRect();
     return { x: r.x + r.width / 2, y: r.y + r.height / 2, h: r.height };

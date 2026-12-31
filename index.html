@@ -77,6 +77,12 @@
       <div class="add-row" id="addRow">
         <button class="add-btn" id="addBtn" title="Add task (Enter)" aria-label="Add task"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
         <input id="taskInput" aria-label="New task" enterkeyhint="done" type="text" dir="auto" placeholder="What matters today?" autocomplete="off">
+        <div class="add-days" id="addDays" role="group" aria-label="Add to">
+          <button type="button" data-add-to="today" aria-pressed="true">Today</button>
+          <button type="button" data-add-to="tomorrow" aria-pressed="false">Tomorrow</button>
+          <button type="button" data-add-to="daily" aria-pressed="false">Every day</button>
+          <span class="add-pick"><button type="button" data-add-to="pick" aria-pressed="false" tabindex="-1">Pick a day</button><input type="date" id="addDate" aria-label="Pick a day"></span>
+        </div>
       </div>
 
       <div class="focus-card hidden" id="focusCard">
@@ -117,11 +123,17 @@
         <div class="day-complete-title">Everything is in bloom</div>
         <div class="day-complete-sub">You finished the whole list. Enjoy the rest of today.</div>
         <ul class="day-facts" id="dayFacts"></ul>
+        <button class="timer-btn" id="planTomorrow">Plan tomorrow</button>
       </div>
 
       <div class="reflection-card hidden" id="reflectionCard">
         <div class="reflection-head">What went well today?</div>
         <textarea id="reflectionInput" rows="1" dir="auto" placeholder="One small win, one good moment"></textarea>
+      </div>
+
+      <div class="coming-card hidden" id="comingCard">
+        <h2>Coming up</h2>
+        <div id="comingList"></div>
       </div>
 
       <div class="note-card">
@@ -146,12 +158,18 @@
             Set as focus
           </button>
           <button class="timer-btn" id="editPostponeBtn">Postpone</button>
+          <button class="timer-btn" id="editRepeatBtn">Repeat</button>
           <button class="danger-btn" id="editDeleteBtn">Delete</button>
         </div>
         <div class="postpone-row hidden" id="editPostponeRow">
+          <button class="postpone-opt hidden" id="editToday" data-postpone="today">Today</button>
           <button class="postpone-opt" data-postpone="tomorrow">Tomorrow</button>
           <button class="postpone-opt" data-postpone="week">Next week</button>
           <input type="date" id="editDate" class="postpone-date" aria-label="Pick a date">
+        </div>
+        <div class="postpone-row repeat-row hidden" id="editRepeatRow">
+          <div class="repeat-days" id="editRepeatDays" role="group" aria-label="Repeat on"></div>
+          <button class="postpone-opt" id="editRepeatAll">Every day</button>
         </div>
         <button class="primary-big" id="editSave">Save</button>
       </div>
@@ -159,6 +177,12 @@
 
     <section class="view hidden" id="historyView">
       <h2 class="view-title">History</h2>
+      <div class="search-row-field">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/></svg>
+        <input type="text" id="searchInput" dir="auto" enterkeyhint="search" autocomplete="off" aria-label="Search tasks and notes" placeholder="Search tasks and notes">
+        <button type="button" class="hidden" id="searchClear" aria-label="Clear search">&times;</button>
+      </div>
+      <div id="searchResults" aria-live="polite"></div>
       <div class="week-card">
         <div class="recap" id="recapLine"></div>
         <div class="chart" id="weekChart"></div>

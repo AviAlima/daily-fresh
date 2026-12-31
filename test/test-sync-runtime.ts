@@ -303,6 +303,32 @@ async function run() {
       ds.forEach((d) => assert.equal(d.runtime.currentStatus().state, 'synced'));
     }
   });
+  await check('a repeating task reaches the other device, and both plant the same one', async () => {
+    const { server, a, b } = await pairOf();
+    const rule = (ts: number, days: number[]) => ({ text: 'gym', days, from: DAY, ts });
+    a.edit((s: any) => { s.repeats = { g: rule(a.now, [0, 1, 2, 3, 4, 5, 6]) }; });
+    await syncAll(a, b);
+    assert.equal(b.read().repeats.g.text, 'gym');
+    for (const d of [a, b]) d.edit((s: any) => d.Logic.plantRepeats(s.days, s.repeats, DAY));
+    a.edit((s: any) => { s.days[DAY].tasks[0].done = true; });
+    await syncAll(a, b);
+    for (const day of [cloudDay(server), a.today(), b.today()]) assert.deepEqual(day.tasks.map((t: any) => [t.text, t.done]), [['gym', true]]);
+    b.edit((s: any) => { s.repeats.g = rule(b.now + 50, []); });
+    await syncAll(b, a);
+    assert.deepEqual(a.read().repeats.g.days, []); assert.deepEqual(server.docs.meta.repeats.g.days, []);
+    assert.equal(a.runtime.currentStatus().state, 'synced');
+  });
+  await check('planting a repeat late does not undo what was done elsewhere', async () => {
+    const { a, b } = await pairOf();
+    const repeats = { g: { text: 'gym', days: [0, 1, 2, 3, 4, 5, 6], from: DAY, ts: 1 } };
+    b.online = false;
+    a.edit((s: any) => { a.Logic.plantRepeats(s.days, repeats, DAY); s.days[DAY].tasks[0].done = true; });
+    await a.sync();
+    // Planted the way the app does it: into the saved copy too, so nothing is stamped as an edit.
+    const state = b.read(); b.Logic.plantRepeats(state.days, repeats, DAY); b.storage.setItem(KEY, JSON.stringify(state)); b.runtime.onLocalChange();
+    await b.reconnect(); await syncAll(a, b);
+    for (const d of [a, b]) assert.deepEqual(d.today().tasks.map((t: any) => t.done), [true]);
+  });
   console.log(passed + ' sync runtime checks passed');
 }
 run().catch((error) => { console.error(error); process.exitCode = 1; });

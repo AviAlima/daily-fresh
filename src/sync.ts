@@ -398,6 +398,12 @@ function mergeMeta(state: AppState, rm: RemoteMeta): { tomorrow: { id: string; t
     state.resetHourTs = rm.resetHourTs;
     changed = true;
   }
+  Object.keys(rm.repeats || {}).forEach((id) => {
+    const mine = (state.repeats || {})[id], theirs = rm.repeats![id];
+    if (mine && !remoteWins(mine.ts, theirs.ts, mine, theirs)) return;
+    state.repeats = { ...state.repeats, [id]: { ...theirs, days: theirs.days.slice() } };
+    changed = true;
+  });
   return { tomorrow, changed };
 }
 
@@ -516,6 +522,7 @@ function taskBehind(local: TaskShape, remote: TaskShape | undefined): boolean {
 }
 
 function cloudBehind(state: AppState, now: number): boolean {
+  if (Object.keys(state.repeats || {}).some((id) => state.repeats![id].ts > (remoteMeta?.repeats?.[id]?.ts || 0))) return true;
   return Object.keys(state.days || {}).some((k) => dayBehind(state.days[k],
     isRecentDay(k, now) ? remoteOpenDays[k] : (remoteArchives[quarterKey(k)] || {})[k]));
 }
@@ -649,14 +656,14 @@ function pushDay(day: DayShape, remote: DayShape | null, now: number): DayShape 
     const ts: TsMap = copyObj(t.ts || {});
     FIELDS.forEach((f) => {
       if (f === 'order') {
-        if (rt && deepEq(t[f], rt[f])) {
+        if (!rt) {
+          ts[f] = ts[f] || now;
+        } else if (deepEq(t[f], rt[f])) {
           ts[f] = Math.max(ts[f] || 0, (rt.ts && rt.ts[f]) || 0);
         } else if (localOrderTs > remoteOrderTs) {
           ts[f] = now;
-        } else if (rt) {
-          ts[f] = (rt.ts && rt.ts[f]) || now;
         } else {
-          ts[f] = now;
+          ts[f] = (rt.ts && rt.ts[f]) || now;
         }
         return;
       }
@@ -704,6 +711,7 @@ function readLocalMeta(state: AppState, now: number, rm?: RemoteMeta | null): Re
     tomorrowTs: 0,
     schema: 'v3'
   };
+  if (state.repeats) lm.repeats = state.repeats;
   const localName = (state.settings && state.settings.name) || '';
   if (rm && typeof rm.name === 'string' && rm.name === localName) {
     lm.name = rm.name;
@@ -1095,13 +1103,15 @@ function init(opts?: { onRemote?: () => void }): void {
   }
   logEvent(initError ? 'init-error' : 'init', initError ? initError : 'firebase ready');
   if (getSync() && getSync()!.paired && db) runInitChain();
-  window.addEventListener('online', () => { syncState.online = true; logEvent('online', ''); flushFailures = 0; if (initialized) retryFlush(); else runInitChain(); notifyStatus(); });
+  window.addEventListener('online', () => { syncState.online = true; logEvent('online', ''); flushFailures = 0; if (initialized) reconnect(); else runInitChain(); notifyStatus(); });
   window.addEventListener('offline', () => { syncState.online = false; logEvent('offline', ''); notifyStatus(); });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { flushNow(); return; }
+    if (document.hidden) { hiddenAt = Date.now(); flushNow(); return; }
     if (!initialized && getSync() && getSync()!.paired && db) {
       initAttempts = 0;
       runInitChain();
+    } else if (initialized && Date.now() - hiddenAt > 30000) {
+      reconnect();
     } else {
       retryFlush();
     }
@@ -1111,6 +1121,17 @@ function init(opts?: { onRemote?: () => void }): void {
   setInterval(checkSyncStatus, 2000);
   setInterval(heartbeat, HEARTBEAT_MS);
   notifyStatus();
+}
+
+let hiddenAt = Date.now();
+
+// After a dropped network or a long sleep the live stream can stay stuck while looking healthy.
+// Open a new one, and read the cloud once directly so nothing waits for it.
+function reconnect(): void {
+  retryFlush();
+  if (!db || !db.disableNetwork || !isPaired()) return;
+  const open = () => db.enableNetwork();
+  db.disableNetwork().then(open, open).catch((e: any) => logEvent('reconnect-error', String((e && e.message) || e))).then(() => flush());
 }
 
 function checkSyncStatus(): void {

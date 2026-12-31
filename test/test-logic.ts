@@ -406,6 +406,32 @@ check('undo of a postpone tombstones the copy and leaves other tasks that day', 
   assert.ok(now[next].tombstones.some((t: any) => t.id === 'a2'));
 });
 
+const daily = (extra: any = {}) => ({ text: 'Gym 30m', days: [0, 1, 2, 3, 4, 5, 6], from: '2026-08-10', ts: 5, ...extra });
+check('a repeating task is planted once, and stays deleted on a day it was deleted', () => {
+  const days: any = {};
+  assert.equal(L.plantRepeats(days, { x: daily() }, KEY), 1);
+  assert.equal(L.plantRepeats(days, { x: daily() }, KEY), 0);
+  assert.equal(days[KEY].tasks[0].estimate, 30);
+  const id = days[KEY].tasks[0].id;
+  days[KEY] = day({ tombstones: [{ id, deletedAt: 9 }] });
+  assert.equal(L.plantRepeats(days, { x: daily() }, KEY), 0);
+});
+check('a repeating task follows its weekdays, start day and off switch', () => {
+  const monday = '2026-08-10';
+  assert.equal(L.repeatsOn(daily({ days: [1] }), monday), true);
+  assert.equal(L.repeatsOn(daily({ days: [2] }), monday), false);
+  assert.equal(L.repeatsOn(daily({ days: [] }), monday), false);
+  assert.equal(L.repeatsOn(daily(), '2026-08-09'), false);
+});
+check('yesterday\'s open repeat is not offered again when today has its own', () => {
+  const days: any = { '2026-08-09': day({ tasks: [T('x', 'Gym'), T('y', 'Other')] }), [KEY]: day({}) };
+  L.plantRepeats(days, { x: daily() }, KEY);
+  assert.deepEqual(L.carryCandidates(days, KEY).map((c: any) => c.task.id), ['y']);
+});
+check('the estimate is not shown twice', () => {
+  for (const [text, want] of [['Report 1h 30m', 'Report'], ['Read 20m', 'Read'], ['Call mom', 'Call mom'], ['45m', '45m'], ['Buy 3 milk', 'Buy 3 milk'], ['דוח 2h', 'דוח']]) assert.equal(L.withoutEstimate(text), want);
+});
+
 for (const [name, data, ok] of [
   ['current format', { days: { '2026-01-01': { tasks: [{ id: 'a', text: 'A' }], note: 'n' } } }, true],
   ['legacy list days', { days: { '2026-01-01': [{ id: 'a', text: 'A' }] } }, true],

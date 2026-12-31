@@ -129,7 +129,7 @@
     pendingBackup = json;
     clearTimeout(backupTimer ?? undefined);
     backupTimer = setTimeout(flushBackup, 600);
-    if (undoEntry && !undoEntry.after) undoEntry.after = savedState.days;
+    if (undoEntry && !undoEntry.after) { undoEntry.after = savedState.days; undoEntry.repeatsAfter = savedState.repeats || {}; }
     if (window.Sync && window.Sync.onLocalChange) window.Sync.onLocalChange();
   }
 
@@ -176,6 +176,7 @@
     activeDay = state.activeDay || currentDayKey();
     if (!state.days[activeDay]) state.days[activeDay] = newDayObj();
     ensureDay(true);
+    if (plantRepeats()) save();
   }
 
   /* ================= Day logic ================= */
@@ -209,11 +210,20 @@
     activeDay = key;
     state.activeDay = key;
     if (!state.days[key]) state.days[key] = newDayObj();
+    plantRepeats();
+    addTarget = '';
     save();
     if (!silent) {
       toast(isFirstDay() ? 'Welcome — your page is fresh' : 'A new day has begun');
     }
     render();
+  }
+
+  // Planted into the saved copy too, so that save() does not take it for something the person typed.
+  function plantRepeats() {
+    var count = Logic.plantRepeats(state.days, state.repeats, activeDay);
+    if (count) Logic.plantRepeats(savedState.days, state.repeats, activeDay);
+    return count;
   }
 
   function dayObj(key: string): DayShape {
@@ -245,24 +255,47 @@
     };
   }
 
+  // Where the add field puts tasks: '' = today, 'daily' = today and every day after, or a later day.
+  var addTarget = '';
+
+  function setRepeat(ruleId: string, text: string, days: number[], from: string) {
+    var old = (state.repeats || {})[ruleId];
+    state.repeats = { ...state.repeats, [ruleId]: { text: text, days: days.slice().sort(), from: from, ts: Math.max(Date.now(), (old ? old.ts : 0) + 1) } };
+  }
+
+  function ruleOf(taskId: string): RepeatRule | null {
+    var rule = (state.repeats || {})[Logic.repeatId(taskId)];
+    return rule && rule.days.length ? rule : null;
+  }
+
+  function repeatLabel(days: number[]) {
+    if (days.length === 7) return 'Every day';
+    return 'Every ' + days.map(function (d) { return new Date(2026, 1, 1 + d).toLocaleDateString(undefined, { weekday: 'short' }); }).join(', ');
+  }
+
   function addTask(raw: string) {
     var lines = String(raw).split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
     if (!lines.length) return;
     if (lines.length > 1) pushUndo();
-    var day = today();
+    var daily = addTarget === 'daily';
+    var target = daily || !addTarget ? activeDay : addTarget;
+    var day = dayObj(target);
     lines.forEach(function (line) {
       var t = makeTask(line);
       t.order = day.tasks.length;
       day.tasks.push(t);
+      if (daily) setRepeat(t.id, line, [0, 1, 2, 3, 4, 5, 6], shiftKey(activeDay, 1));
     });
+    if (daily) setAddTarget('');
     save();
     render();
-    if (lines.length === 1) toast('Task added');
-    else toast(lines.length + ' tasks added', { label: 'Undo', fn: doUndo });
+    var place = daily ? '. It comes back every day' : target === activeDay ? '' : ' to ' + dayLabel(target);
+    if (lines.length === 1) toast('Task added' + place);
+    else toast(lines.length + ' tasks added' + place, { label: 'Undo', fn: doUndo });
   }
 
-  function removeTask(id: string) {
-    var day = today();
+  function removeTask(id: string, dayKey?: string) {
+    var day = dayObj(dayKey || activeDay);
     var idx = day.tasks.findIndex(function (t) { return t.id === id; });
     if (idx === -1) return;
     pushUndo();
@@ -273,7 +306,7 @@
     day.tasks.splice(idx, 1);
     save();
     render();
-    toast('Task deleted', { label: 'Undo', fn: doUndo });
+    toast(ruleOf(id) ? 'Deleted for this day only' : 'Task deleted', { label: 'Undo', fn: doUndo });
   }
 
   function toggleTask(id: string) {
@@ -344,10 +377,14 @@
     var day = state.days[dayKey || activeDay];
     var task = day && day.tasks.find(function (t) { return t.id === id; });
     if (!task) return;
+    var changed = task.text !== text.trim();
     task.text = text.trim();
     task.estimate = parseEstimate(task.text);
+    var rule = ruleOf(id);
+    if (rule && changed) setRepeat(Logic.repeatId(id), task.text, rule.days, rule.from);
     save();
     render();
+    if (rule && changed) toast('Changed here and on the coming days');
   }
 
   function toggleFocus(id: string) {
@@ -421,8 +458,9 @@
 
   /* ================= Postpone ================= */
 
-  function postponeTask(id: string, targetKey: string, editedText?: string) {
-    var day = today();
+  function postponeTask(id: string, targetKey: string, editedText?: string, fromKey?: string) {
+    var sourceKey = fromKey || activeDay;
+    var day = dayObj(sourceKey);
     var idx = day.tasks.findIndex(function (t) { return t.id === id; });
     if (idx === -1) return;
     var task = day.tasks[idx];
@@ -430,15 +468,25 @@
     pushUndo();
     if (day.focus === id) day.focus = null;
     if (!day.tombstones) day.tombstones = [];
-    day.tombstones.push({ id: id, deletedAt: Date.now(), cf: task.carriedFrom ? { day: task.carriedFrom.day, id: task.carriedFrom.id } : null });
+    var rule = ruleOf(id);
+    var skip = !!rule && Logic.repeatsOn(rule, targetKey);
+    day.tombstones.push({ id: id, deletedAt: Date.now(), cf: task.carriedFrom ? { day: task.carriedFrom.day, id: task.carriedFrom.id } : null, t: skip ? Logic.trashed(task) : undefined });
     day.tasks.splice(idx, 1);
+    if (rule && skip) {
+      if (editedText !== undefined && editedText !== task.text) setRepeat(Logic.repeatId(id), editedText, rule.days, rule.from);
+      // It is due that day anyway; moving it there would make two.
+      save();
+      render();
+      toast('Skipped. It is back ' + (targetKey === shiftKey(activeDay, 1) ? 'tomorrow' : 'on ' + dayLabel(targetKey)), { label: 'Undo', fn: doUndo });
+      return;
+    }
     var td = dayObj(targetKey);
     var t: TaskShape = {
       id: uid(),
       text: editedText === undefined ? task.text : editedText,
       done: false,
       estimate: editedText === undefined ? task.estimate : parseEstimate(editedText),
-      carriedFrom: { day: activeDay, id: id },
+      carriedFrom: { day: sourceKey, id: id },
       created: new Date().toISOString(),
       order: td.tasks.length,
       doneAt: null,
@@ -453,10 +501,10 @@
   /* ================= Undo ================= */
 
   // One reversible action: the days just before it, and just after its save.
-  var undoEntry: { before: Record<string, DayShape>; after: Record<string, DayShape> | null } | null = null;
+  var undoEntry: { before: Record<string, DayShape>; after: Record<string, DayShape> | null; repeats: Record<string, RepeatRule>; repeatsAfter: Record<string, RepeatRule> } | null = null;
 
   function pushUndo() {
-    undoEntry = { before: JSON.parse(JSON.stringify(state.days)), after: null };
+    undoEntry = { before: JSON.parse(JSON.stringify(state.days)), after: null, repeats: { ...state.repeats }, repeatsAfter: {} };
   }
 
   function doUndo() {
@@ -464,6 +512,11 @@
     undoEntry = null;
     if (!entry || !entry.after) return;
     Logic.undoChange(state.days, entry.before, entry.after, Date.now());
+    Object.keys(entry.repeatsAfter).forEach(function (id) {
+      var old = entry!.repeats[id], made = entry!.repeatsAfter[id], now = (state.repeats || {})[id];
+      if (!now || now.ts !== made.ts || (old && old.ts === made.ts)) return;
+      setRepeat(id, (old || made).text, old ? old.days : [], (old || made).from);
+    });
     Object.keys(celebratingTasks).forEach(function (key) {
       var parts = key.split('|');
       var restored = state.days[parts[0]];
@@ -665,6 +718,10 @@
     return '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5z"/></svg>';
   }
 
+  function repeatIcon() {
+    return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11a8 8 0 0 1 14-4.5L20 8.5M20 4v4.5h-4.5M20 13a8 8 0 0 1-14 4.5L4 15.5M4 20v-4.5h4.5"/></svg>';
+  }
+
   function taskHtml(t: TaskShape, dayKey: string) {
     var isToday = dayKey === activeDay;
     var direction = textDirection(t.text);
@@ -682,7 +739,8 @@
       '<button class="check" data-check="' + t.id + '" aria-pressed="' + t.done + '" aria-label="' + escapeHtml((t.done ? 'Mark incomplete: ' : 'Complete: ') + t.text) + '">' + checkSvg() +
       '<span class="save-mark" aria-hidden="true">' + checkSvg() + '</span>' +
       '<span class="burst" aria-hidden="true">' + petals + '</span></button>' +
-      '<span class="task-text" dir="' + direction + '"><span>' + escapeHtml(t.text) + '</span></span>' +
+      '<span class="task-text" dir="' + direction + '"><span>' + escapeHtml(t.estimate ? Logic.withoutEstimate(t.text) : t.text) + '</span></span>' +
+      (ruleOf(t.id) ? '<span class="repeat-mark" title="' + repeatLabel(ruleOf(t.id)!.days) + '" aria-label="' + repeatLabel(ruleOf(t.id)!.days) + '">' + repeatIcon() + '</span>' : '') +
       estChip +
       actions +
       '</div></li>'
@@ -880,6 +938,8 @@
     $('swipeHint').classList.toggle('hidden', !open.length || !isTouchScreen() || swipeLearned);
 
     renderCarry();
+    renderComing();
+    renderAddTarget();
     renderFocus();
     renderNote();
   }
@@ -912,6 +972,99 @@
   function greeting() {
     return Logic.greeting(new Date(), state.settings.name);
   }
+
+  /* ----- Coming up ----- */
+
+  var comingAll = false;
+
+  function renderComing() {
+    var keys = Object.keys(state.days).filter(function (k) { return k > activeDay && state.days[k].tasks.length > 0; }).sort();
+    var total = keys.reduce(function (sum, k) { return sum + state.days[k].tasks.length; }, 0);
+    var shown = 0;
+    var html = keys.map(function (k) {
+      var tasks = orderedTasks(state.days[k].tasks);
+      if (!comingAll) tasks = tasks.slice(0, Math.max(0, 6 - shown));
+      shown += tasks.length;
+      return !tasks.length ? '' : '<h3>' + dayLabel(k) + '</h3>' + tasks.map(function (t) {
+        return '<button type="button" class="coming-task' + (t.done ? ' done' : '') + '" data-coming="' + escapeHtml(t.id) + '" data-coming-day="' + k + '" dir="' + textDirection(t.text) + '"><span dir="auto">' +
+          escapeHtml(t.estimate ? Logic.withoutEstimate(t.text) : t.text) + '</span>' + (t.estimate ? '<span class="est-chip">' + fmtEstimate(t.estimate) + '</span>' : '') + '</button>';
+      }).join('');
+    }).join('');
+    if (total > shown) html += '<button type="button" class="coming-more" data-coming-more>Show ' + (total - shown) + ' more</button>';
+    setHtml($('comingList'), html);
+    $('comingCard').classList.toggle('hidden', !total);
+  }
+
+  $('comingList').addEventListener('click', function (e) {
+    var button = (e.target as HTMLElement).closest<HTMLElement>('button');
+    if (!button) return;
+    if (button.dataset.coming) openEdit(button.dataset.coming, button.dataset.comingDay);
+    else { comingAll = true; renderComing(); }
+  });
+
+  /* ----- Which day the add field writes to ----- */
+
+  function setAddTarget(target: string) {
+    addTarget = target === activeDay ? '' : target;
+    renderAddTarget();
+  }
+
+  function renderAddTarget() {
+    var tomorrow = shiftKey(activeDay, 1);
+    var picked = addTarget && addTarget !== 'daily' && addTarget !== tomorrow;
+    els.addRow.classList.toggle('elsewhere', !!addTarget);
+    document.querySelectorAll<HTMLElement>('[data-add-to]').forEach(function (chip) {
+      var to = chip.dataset.addTo;
+      var on = to === 'today' ? !addTarget : to === 'tomorrow' ? addTarget === tomorrow : to === 'daily' ? addTarget === 'daily' : !!picked;
+      chip.setAttribute('aria-pressed', String(on));
+      if (to === 'pick') chip.textContent = picked ? dayLabel(addTarget) : 'Pick a day';
+    });
+    $<HTMLInputElement>('addDate').min = tomorrow;
+    els.taskInput.placeholder = addTarget === 'daily' ? 'What do you do every day?' : addTarget === tomorrow ? 'What matters tomorrow?' : picked ? 'What matters on ' + dayLabel(addTarget) + '?' : 'What matters today?';
+  }
+
+  // The day choices leave only after the hand has rested: folding them during a press would
+  // slide the list from under the finger and the tap would miss.
+  var foldTimer: number | null = null;
+  var pressing = false;
+  function foldAddDays() {
+    clearTimeout(foldTimer ?? undefined);
+    if (!els.addRow.classList.contains('choosing')) return;
+    foldTimer = setTimeout(function () {
+      if (pressing || dragState) foldAddDays();
+      else if (!els.addRow.contains(document.activeElement)) els.addRow.classList.remove('choosing');
+    }, 900);
+  }
+  els.addRow.addEventListener('focusin', function () { els.addRow.classList.add('choosing'); });
+  els.addRow.addEventListener('focusout', foldAddDays);
+  document.addEventListener('pointerdown', function () { pressing = true; foldAddDays(); }, { capture: true, passive: true });
+  ['pointerup', 'pointercancel'].forEach(function (type) {
+    document.addEventListener(type, function () { pressing = false; foldAddDays(); }, { capture: true, passive: true });
+  });
+
+  // Keep the keyboard up while choosing a day.
+  $('addDays').addEventListener('pointerdown', function (e) { if (!(e.target as HTMLElement).closest('#addDate')) e.preventDefault(); });
+  $('addDays').addEventListener('mousedown', function (e) { if (!(e.target as HTMLElement).closest('#addDate')) e.preventDefault(); });
+  $('addDays').addEventListener('click', function (e) {
+    var to = (e.target as HTMLElement).closest<HTMLElement>('[data-add-to]')?.dataset.addTo;
+    if (!to || to === 'pick') return;
+    setAddTarget(to === 'today' ? '' : to === 'tomorrow' ? shiftKey(activeDay, 1) : to);
+    haptic(6);
+  });
+  $('addDate').addEventListener('click', function () {
+    try { $<HTMLInputElement>('addDate').showPicker(); } catch (e) { /* the browser opens it by itself */ }
+  });
+  $('addDate').addEventListener('change', function () {
+    var value = $<HTMLInputElement>('addDate').value;
+    if (value && value > activeDay) setAddTarget(value);
+    $<HTMLInputElement>('addDate').value = '';
+    focusTaskInput();
+  });
+  $('planTomorrow').addEventListener('click', function () {
+    setAddTarget(shiftKey(activeDay, 1));
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    focusTaskInput();
+  });
 
   function renderFocus() {
     var day = today();
@@ -1014,15 +1167,80 @@
     }).join(''));
 
     renderRecap(last7);
+    renderSearch();
     renderCalendar();
 
     var keys = Object.keys(state.days)
-      .filter(function (k) { return k !== activeDay && hasContent({ [k]: state.days[k] }); })
+      .filter(function (k) { return k < activeDay && hasContent({ [k]: state.days[k] }); })
       .sort()
       .reverse();
     if (!openDays) openDays = new Set(keys.filter(function (k) { return k < activeDay; }).slice(0, 1));
     setHtml(els.historyList, keys.map(dayCardHtml).join(''));
     els.emptyHistory.style.display = keys.length ? 'none' : '';
+  }
+
+  /* ----- Search ----- */
+
+  function highlight(text: string, query: string) {
+    var at = text.toLowerCase().indexOf(query);
+    if (at < 0) return escapeHtml(text);
+    // Long notes: show the part around the match.
+    var start = at > 60 ? at - 40 : 0;
+    var end = Math.min(text.length, at + query.length + 120);
+    return (start ? '\u2026' : '') + escapeHtml(text.slice(start, at)) + '<mark>' + escapeHtml(text.slice(at, at + query.length)) + '</mark>' + escapeHtml(text.slice(at + query.length, end)) + (end < text.length ? '\u2026' : '');
+  }
+
+  function renderSearch() {
+    var query = $<HTMLInputElement>('searchInput').value.trim().toLowerCase();
+    $('historyView').classList.toggle('searching', !!query);
+    $('searchClear').classList.toggle('hidden', !query);
+    if (!query) { setHtml($('searchResults'), ''); return; }
+    var rows: string[] = [];
+    Object.keys(state.days).sort().reverse().forEach(function (k) {
+      var day = state.days[k];
+      function row(text: string, kind: string, done: boolean) {
+        if (!text || !text.toLowerCase().includes(query)) return;
+        rows.push('<button type="button" class="search-row' + (done ? ' done' : '') + '" data-found="' + k + '" dir="' + textDirection(text) + '"><span class="tick">' + (done ? checkSvg() : '') + '</span><span class="carry-choice-copy"><span class="carry-day" dir="ltr">' + dayLabel(k) + kind + '</span><span class="search-text" dir="auto">' + highlight(text, query) + '</span></span></button>');
+      }
+      orderedTasks(day.tasks).forEach(function (t) { row(t.text, '', t.done); });
+      row(day.note, ', notes', false);
+      row(day.reflection, ', what went well', false);
+    });
+    setHtml($('searchResults'), rows.length
+      ? '<p class="search-count">' + (rows.length > 60 ? 'Latest 60 of ' + rows.length : rows.length === 1 ? '1 match' : rows.length + ' matches') + '</p>' + rows.slice(0, 60).join('')
+      : '<p class="carry-empty">No task or note contains these words.</p>');
+  }
+
+  $('searchInput').addEventListener('input', renderSearch);
+  $('searchInput').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.isComposing) dismissKeyboard();
+    if (e.key === 'Escape') { $<HTMLInputElement>('searchInput').value = ''; renderSearch(); }
+  });
+  $('searchClear').addEventListener('click', function () {
+    $<HTMLInputElement>('searchInput').value = '';
+    renderSearch();
+    $('searchInput').focus();
+  });
+  $('searchResults').addEventListener('click', function (e) {
+    var key = (e.target as HTMLElement).closest<HTMLElement>('[data-found]')?.dataset.found;
+    if (!key) return;
+    $<HTMLInputElement>('searchInput').value = '';
+    renderSearch();
+    showDay(key);
+  });
+
+  function showDay(key: string) {
+    if (key >= activeDay) {
+      comingAll = true;
+      switchView('today');
+      renderComing();
+      if (key > activeDay) $('comingCard').scrollIntoView({ block: 'center', behavior: 'instant' });
+      return;
+    }
+    var card = els.historyList.querySelector<HTMLDetailsElement>('[data-day="' + key + '"]');
+    if (!card) return;
+    card.open = true;
+    card.scrollIntoView({ behavior: motionEnabled() ? 'smooth' : 'auto', block: 'center' });
   }
 
   // Which past days are expanded; kept across the re-renders a sync can trigger.
@@ -1212,7 +1430,7 @@
     addTask(text);
     els.taskInput.value = '';
     els.taskInput.focus({ preventScroll: true });
-    revealNewTask();
+    if (!addTarget) revealNewTask();
   }
 
   function focusTaskInput() {
@@ -1296,7 +1514,13 @@
     editId = id;
     editDayKey = key;
     els.editText.value = task.text;
-    els.editRow.classList.toggle('hidden', key !== activeDay);
+    var later = key > activeDay;
+    els.editRow.classList.toggle('hidden', key < activeDay);
+    els.editFocusBtn.classList.toggle('hidden', later);
+    els.editPostponeBtn.textContent = later ? 'Move' : 'Postpone';
+    $('editToday').classList.toggle('hidden', !later);
+    $('editRepeatRow').classList.add('hidden');
+    renderEditRepeat();
     els.editFocusBtn.textContent = day.focus === id ? 'Clear focus' : 'Set as focus';
     els.editPostponeBtn.classList.toggle('hidden', task.done);
     els.editPostponeRow.classList.add('hidden');
@@ -1310,6 +1534,43 @@
       els.editText.setSelectionRange(els.editText.value.length, els.editText.value.length);
     }
   }
+
+  function renderEditRepeat() {
+    var rule = editId ? ruleOf(editId) : null;
+    $('editRepeatBtn').textContent = rule ? repeatLabel(rule.days) : 'Repeat';
+    document.querySelectorAll<HTMLElement>('#editRepeatDays [data-dow]').forEach(function (b) {
+      b.setAttribute('aria-pressed', String(!!rule && rule.days.includes(+(b.dataset.dow || 0))));
+    });
+    $('editRepeatAll').textContent = rule ? 'Stop repeating' : 'Every day';
+  }
+
+  function changeRepeat(change: (days: number[]) => number[]) {
+    var task = editId && state.days[editDayKey || activeDay]?.tasks.find(function (t) { return t.id === editId; });
+    if (!task) return;
+    var rule = ruleOf(task.id);
+    setRepeat(Logic.repeatId(task.id), task.text, change(rule ? rule.days : []), rule ? rule.from : shiftKey(editDayKey || activeDay, 1));
+    haptic(6);
+    save();
+    renderEditRepeat();
+  }
+
+  $('editRepeatDays').innerHTML = [0, 1, 2, 3, 4, 5, 6].map(function (d) {
+    var date = new Date(2026, 1, 1 + d);
+    return '<button type="button" data-dow="' + d + '" aria-pressed="false" aria-label="' + date.toLocaleDateString(undefined, { weekday: 'long' }) + '">' + date.toLocaleDateString('en', { weekday: 'short' }).slice(0, 2) + '</button>';
+  }).join('');
+  $('editRepeatBtn').addEventListener('click', function () {
+    els.editPostponeRow.classList.add('hidden');
+    $('editRepeatRow').classList.toggle('hidden');
+  });
+  $('editRepeatDays').addEventListener('click', function (e) {
+    var button = (e.target as HTMLElement).closest<HTMLElement>('[data-dow]');
+    if (!button) return;
+    var dow = +(button.dataset.dow || 0);
+    changeRepeat(function (days) { return days.includes(dow) ? days.filter(function (d) { return d !== dow; }) : days.concat(dow); });
+  });
+  $('editRepeatAll').addEventListener('click', function () {
+    changeRepeat(function (days) { return days.length ? [] : [0, 1, 2, 3, 4, 5, 6]; });
+  });
 
   function closeEdit(discard = false) {
     if (!editId) return;
@@ -1334,12 +1595,14 @@
 
   function postponeFromEdit(targetKey: string) {
     if (!editId) return;
-    if (targetKey <= activeDay) { toast('Pick a day after today'); return; }
+    var sourceKey = editDayKey || activeDay;
+    if (targetKey < activeDay || (targetKey === activeDay && sourceKey === activeDay)) { toast('Pick a day after today'); return; }
+    if (targetKey === sourceKey) { toast('It is already on that day'); return; }
     var text = els.editText.value.trim();
     if (!text) { els.editText.focus(); return; }
     var id = editId;
     closeEdit(true);
-    postponeTask(id, targetKey, text);
+    postponeTask(id, targetKey, text, sourceKey);
   }
 
   els.editClose.addEventListener('click', function () { closeEdit(); });
@@ -1368,6 +1631,7 @@
     els.editFocusBtn.textContent = day.focus === editId ? 'Clear focus' : 'Set as focus';
   });
   els.editPostponeBtn.addEventListener('click', function () {
+    $('editRepeatRow').classList.add('hidden');
     els.editPostponeRow.classList.toggle('hidden');
   });
   els.editPostponeRow.addEventListener('click', function (e) {
@@ -1375,7 +1639,7 @@
     if (!t) return;
     var btn = t.closest<HTMLElement>('[data-postpone]') as HTMLElement;
     if (!btn) return;
-    postponeFromEdit(btn.dataset.postpone === 'week' ? shiftKey(activeDay, 7) : shiftKey(activeDay, 1));
+    postponeFromEdit(btn.dataset.postpone === 'today' ? activeDay : btn.dataset.postpone === 'week' ? shiftKey(activeDay, 7) : shiftKey(activeDay, 1));
   });
   els.editDate.addEventListener('change', function () {
     if (els.editDate.value) postponeFromEdit(els.editDate.value);
@@ -1383,8 +1647,9 @@
   els.editDeleteBtn.addEventListener('click', function () {
     if (!editId) return;
     var id = editId;
+    var from = editDayKey || activeDay;
     closeEdit(true);
-    removeTask(id);
+    removeTask(id, from);
   });
 
   els.carryList.addEventListener('change', function (e) {
@@ -1467,14 +1732,7 @@
     if (!t) return;
     var cell = t.closest<HTMLElement>('[data-cal-day]');
     if (!cell || cell.classList.contains('empty-cell')) return;
-    var key = cell.dataset.calDay;
-    if (key === activeDay) {
-      switchView('today');
-      return;
-    }
-    var card = els.historyList.querySelector('[data-day="' + key + '"]');
-    if (card) (card as HTMLDetailsElement).open = true;
-    if (card) card.scrollIntoView({ behavior: motionEnabled() ? 'smooth' : 'auto', block: 'start' });
+    showDay(cell.dataset.calDay || activeDay);
   });
 
   $('calPrev').addEventListener('click', function () {
@@ -2703,6 +2961,7 @@
   keepDailyCopy(currentDayKey(), savedState.days);
   applyTheme();
   ensureDay(true);
+  if (plantRepeats()) save();
   render();
   switchView(returnToUpdate ? 'settings' : 'today');
   if (returnToUpdate) {

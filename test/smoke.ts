@@ -24,7 +24,7 @@ const { chromium } = require('/Users/avi.alima/.nvm/versions/node/v20.10.0/lib/n
   await page.waitForTimeout(300);
   const tasks = await page.$$eval('#taskList .task', (els: any[]) => els.map((e: any) => e.querySelector('.task-text').textContent));
   console.log('tasks:', JSON.stringify(tasks));
-  if (tasks.length !== 2 || tasks[0] !== 'Buy milk 10m') throw new Error('tasks failed: ' + JSON.stringify(tasks));
+  if (tasks.length !== 2 || tasks[0] !== 'Buy milk') throw new Error('tasks failed: ' + JSON.stringify(tasks));
 
   // toggle done -> moves to done list
   await page.click('#taskList .task .check');

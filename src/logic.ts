@@ -69,6 +69,7 @@
     const diff = Math.round((+todayStart - +d) / 86400000);
     if (diff === 0) return 'Today';
     if (diff === 1) return 'Yesterday';
+    if (diff === -1) return 'Tomorrow';
     if (diff > 1 && diff < 7) return diff + ' days ago';
     return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
   }
@@ -93,6 +94,43 @@
     m = text.match(/(\d+)\s*m\s*$/i);
     if (m) return parseInt(m[1], 10);
     return 0;
+  }
+
+  // The estimate has its own label, so the task text does not need to say it again.
+  function withoutEstimate(text: string) {
+    return text.replace(/[\s,(~-]*\b\d+(?:\.\d+)?\s*h\s*(?:\d+\s*m)?\s*$|[\s,(~-]*\b\d+\s*m\s*$/i, '').trim() || text;
+  }
+
+  /* ---------- Repeating tasks ---------- */
+
+  function repeatId(taskId: string): string {
+    return taskId.startsWith('r~') ? taskId.split('~')[1] : taskId;
+  }
+
+  function repeatsOn(rule: RepeatRule | undefined, key: string): boolean {
+    if (!rule || key < rule.from) return false;
+    const p = key.split('-');
+    return rule.days.includes(new Date(+p[0], +p[1] - 1, +p[2]).getDay());
+  }
+
+  // Put the day's repeating tasks in place. The id depends only on the rule and the day, and
+  // the timestamps are the lowest possible, so when several devices do this they end up with
+  // one task, and anything a person did to it always wins.
+  function plantRepeats(days: Record<string, DayShape>, repeats: Record<string, RepeatRule> | undefined, key: string): number {
+    let count = 0;
+    Object.keys(repeats || {}).sort().forEach(function (ruleId) {
+      const rule = repeats![ruleId];
+      if (!repeatsOn(rule, key)) return;
+      const day = days[key] || (days[key] = newDay());
+      const id = 'r~' + ruleId + '~' + key;
+      if (day.tasks.some(t => t.id === id) || (day.tombstones || []).some(t => t.id === id)) return;
+      day.tasks.push({
+        id, text: rule.text, done: false, estimate: parseEstimate(rule.text), order: day.tasks.length, carriedFrom: null,
+        created: key, doneAt: null, ts: { text: 1, done: 1, estimate: 1, carriedFrom: 1, order: 1 }
+      });
+      count++;
+    });
+    return count;
   }
 
   function fmtEstimate(min: number) {
@@ -335,10 +373,17 @@
         latest[r] = { day: k, id: t.id, done: !!t.done };
       });
     });
+    // A repeating task that already came back needs no catching up.
+    const lastRepeat: Record<string, string> = {};
+    Object.keys(days).filter(k => k <= activeDay).sort().forEach(function (k) {
+      (days[k].tasks || []).concat((days[k].tombstones || []) as any).forEach(function (t) {
+        if (t && t.id && t.id.startsWith('r~')) lastRepeat[repeatId(t.id)] = k;
+      });
+    });
     const res: { day: string; task: TaskShape }[] = [];
     past.slice().reverse().forEach(function (k) {
       (days[k].tasks || []).forEach(function (t) {
-        if (!t || t.done) return;
+        if (!t || t.done || (lastRepeat[repeatId(t.id)] || '') > k) return;
         const r = rootOf(t, days, k);
         if (!r || carried[r]) return;
         if (t.text && openText[t.text.trim().toLowerCase()]) return;
@@ -389,6 +434,13 @@
         });
       }
     });
+    if (p.repeats && typeof p.repeats === 'object') {
+      s.repeats = {};
+      Object.keys(p.repeats).forEach(function (id) {
+        const r = p.repeats[id];
+        if (r && typeof r.text === 'string' && Array.isArray(r.days)) s.repeats![id] = { text: r.text, days: r.days, from: String(r.from || ''), ts: +r.ts || 0 };
+      });
+    }
     if (typeof p.tomorrowTs === 'number') s.tomorrowTs = p.tomorrowTs;
     if (typeof p.nameTs === 'number') s.nameTs = p.nameTs;
     if (typeof p.resetHourTs === 'number') s.resetHourTs = p.resetHourTs;
@@ -494,6 +546,10 @@
     carryCandidates,
     migrate,
     undoChange,
+    withoutEstimate,
+    repeatId,
+    repeatsOn,
+    plantRepeats,
     clearDay,
     trashed,
     trashList,

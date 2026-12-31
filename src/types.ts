@@ -52,6 +52,16 @@ interface SettingsShape {
   name: string;
 }
 
+/** A task that comes back on chosen weekdays. Keyed by the id of the task it started from. */
+interface RepeatRule {
+  text: string;
+  /** 0 = Sunday. Empty once the repeat is switched off. */
+  days: number[];
+  /** first day it may appear on */
+  from: string;
+  ts: number;
+}
+
 interface AppState {
   settings: SettingsShape;
   days: Record<string, DayShape>;
@@ -61,6 +71,7 @@ interface AppState {
   tomorrowTs?: number;
   nameTs?: number;
   resetHourTs?: number;
+  repeats?: Record<string, RepeatRule>;
 }
 
 interface RemoteMeta {
@@ -72,6 +83,7 @@ interface RemoteMeta {
   tomorrow: { id: string; text: string }[];
   tomorrowTs: number;
   schema?: string;
+  repeats?: Record<string, RepeatRule>;
 }
 
 interface SyncLogEntry {

@@ -8,6 +8,9 @@ A calm, Microsoft To Do-inspired daily task app. Every day starts with a fresh, 
 - **Nothing is ever lost** — unfinished tasks move to History automatically.
 - **Carry over** — pick individual unfinished tasks from previous days (or "Bring all") to add them to today's list. Carried tasks are tagged so you can see where they came from.
 - **History** — every past day is stored with its completed and uncompleted tasks.
+- **Plan ahead** — while adding, choose Tomorrow or any later day. Planned tasks wait under *Coming up*.
+- **Repeating tasks** — add one as *Every day*, or open a task and pick its weekdays.
+- **Search** — find any task or note, from any day, in History.
 - **A living garden** — every task is a sprout that blooms when you finish it, under a sky that follows the time of day.
 - **Swipe** — on a phone, swipe a task right to finish it or left to move it to tomorrow. Every action offers Undo.
 
